@@ -1,4 +1,5 @@
 """知微能碳 — 数据监控 API"""
+from datetime import datetime
 from fastapi import APIRouter, Query
 from db import get_db, ok
 
@@ -82,3 +83,32 @@ async def add_alarm_rule(body: dict):
     rid = c.lastrowid
     conn.close()
     return ok({"id": rid, "message": "规则已添加"})
+
+
+@router.post("/api/monitoring/alarms/{alarm_id}/handle")
+async def handle_alarm(alarm_id: int, body: dict):
+    """人工处理报警：记录处理状态与处理意见（正确数据流闭环）
+
+    body: {status: 'pending'|'resolved', handle_result: str, handled_by: str}
+      - pending：标记待确认（处理中）
+      - resolved：标记已处理（自动写入 resolved_at）
+    处理人/处理时间由服务端按当前操作人记录。
+    """
+    conn = get_db(); c = conn.cursor()
+    if not c.execute("SELECT id FROM alarms WHERE id=?", (alarm_id,)).fetchone():
+        conn.close()
+        return {"code": 1, "message": "报警不存在"}
+    status = body.get("status") or "resolved"
+    if status not in ("pending", "resolved", "active"):
+        status = "resolved"
+    handle_result = (body.get("handle_result") or "").strip()
+    handled_by = (body.get("handled_by") or "").strip()
+    handled_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    resolved_at = handled_at if status == "resolved" else None
+    c.execute(
+        "UPDATE alarms SET status=?, handle_result=?, handled_by=?, handled_at=?, resolved_at=? WHERE id=?",
+        (status, handle_result, handled_by, handled_at, resolved_at, alarm_id),
+    )
+    conn.commit(); conn.close()
+    return ok({"id": alarm_id, "status": status, "handled_at": handled_at,
+               "message": "处理已保存"})

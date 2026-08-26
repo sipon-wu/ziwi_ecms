@@ -86,6 +86,7 @@ from routers.dict_router import router as dict_router
 from routers.supplier import router as supplier_router
 from routers.datasource import router as datasource_router
 from routers.device_mgmt import router as device_mgmt_router
+from routers.device_check import router as device_check_router
 from routers.license_router import router as license_router
 
 app.include_router(dashboard_router)
@@ -104,6 +105,7 @@ app.include_router(dict_router)
 app.include_router(supplier_router)
 app.include_router(datasource_router)
 app.include_router(device_mgmt_router)
+app.include_router(device_check_router)
 app.include_router(license_router)
 
 

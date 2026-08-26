@@ -1,8 +1,69 @@
 """知微能碳 — 碳管理 API"""
+import json
 from fastapi import APIRouter, Query, Depends
 from db import get_db, ok
 from auth import require_perm
 from datetime import datetime, timedelta
+
+NOW = lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+# 核查清单默认项（演示种子，审核员可勾选确认）
+DEFAULT_AUDIT_ITEMS = [
+    {"name": "组织边界确认", "description": "确认排放源边界和组织范围", "done": True},
+    {"name": "排放源识别", "description": "识别范围1和范围2排放源", "done": True},
+    {"name": "活动数据收集", "description": "收集能源消耗和物料使用数据", "done": True},
+    {"name": "排放因子确认", "description": "确认使用的碳排放因子", "done": True},
+    {"name": "排放量计算", "description": "完成碳排放量核算", "done": False},
+    {"name": "数据质量审核", "description": "审核数据的完整性和准确性", "done": False},
+    {"name": "核查报告编制", "description": "编制碳排放核查报告", "done": False},
+]
+
+AUDIT_STATUS_TEXT = {"pending": "待核查", "in_progress": "核查中",
+                     "completed": "已通过", "failed": "未通过"}
+
+# 碳核查支撑材料（参考信息，演示占位）
+AUDIT_FILES = [
+    {"name": "碳排放报告", "format": "PDF", "size": "2.3MB"},
+    {"name": "排放因子清单", "format": "XLSX", "size": "1.1MB"},
+    {"name": "活动数据台账", "format": "XLSX", "size": "3.5MB"},
+    {"name": "核查声明", "format": "PDF", "size": "0.8MB"},
+]
+
+
+# 四阶段审核状态机
+STAGE_KEYS = ["data_quality", "methodology", "report", "material"]
+STAGE_LABELS = {"data_quality": "数据质量", "methodology": "核算方法学",
+                "report": "报告签发", "material": "材料提交"}
+DEFAULT_STAGES = {k: {"status": "pending", "opinion": "", "by": "", "at": "",
+                      "submit_org": "", "submit_date": ""} for k in STAGE_KEYS}
+
+
+def derive_overall(stages):
+    vals = [s.get("status", "pending") for s in stages.values()]
+    if all(v == "completed" for v in vals):
+        return "completed"
+    if all(v == "pending" for v in vals):
+        return "pending"
+    return "in_progress"
+
+
+def ensure_audit_table():
+    conn = get_db(); c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS carbon_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        year INTEGER,
+        audit_status TEXT DEFAULT 'pending',
+        audit_opinion TEXT,
+        audited_by TEXT,
+        audited_at TEXT,
+        items TEXT,
+        stages TEXT,
+        updated_at TEXT
+    )''')
+    cols = [r[1] for r in c.execute("PRAGMA table_info(carbon_audit)")]
+    if "stages" not in cols:
+        c.execute("ALTER TABLE carbon_audit ADD COLUMN stages TEXT")
+    conn.commit(); conn.close()
 
 router = APIRouter(tags=["碳管理"])
 T = datetime.now()
@@ -114,26 +175,99 @@ def carbon_budget(month: str = Query(default=TM)):
 @router.get("/api/carbon/audit_support")
 @router.get("/api/carbon/audit")
 def carbon_audit_support(year: int = 2026, _: str = Depends(require_perm("audit"))):
-    return ok({"year": year, "material_package_url": "/exports/carbon_audit_2026.zip",
-               "download_url": "https://ziwi.cn/download/carbon_audit_2026.zip",
-               "materials": "https://ziwi.cn/download/carbon_audit_2026.zip",
-               "checklist": ["能源消费台账", "排放因子引用文件", "各月度排放计算底稿", "第三方核查报告模板"],
-               "status": "in_progress",
-               "audit_status": "in_progress",
-               "items": [
-                   {"name": "组织边界确认", "description": "确认排放源边界和组织范围", "done": True},
-                   {"name": "排放源识别", "description": "识别范围1和范围2排放源", "done": True},
-                   {"name": "活动数据收集", "description": "收集能源消耗和物料使用数据", "done": True},
-                   {"name": "排放因子确认", "description": "确认使用的碳排放因子", "done": True},
-                   {"name": "排放量计算", "description": "完成碳排放量核算", "done": False},
-                   {"name": "数据质量审核", "description": "审核数据的完整性和准确性", "done": False},
-                   {"name": "核查报告编制", "description": "编制碳排放核查报告", "done": False},
-               ],
-               "audit_files": [
-                   {"name": "碳排放报告", "format": "PDF", "size": "2.3MB"},
-                   {"name": "排放因子清单", "format": "XLSX", "size": "1.1MB"},
-                   {"name": "活动数据台账", "format": "XLSX", "size": "3.5MB"},
-                   {"name": "核查声明", "format": "PDF", "size": "0.8MB"},
-               ],
-               "last_audit_date": f"{year}-06-01",
-               "auditor": "中环联合认证中心"})
+    ensure_audit_table()
+    conn = get_db(); c = conn.cursor()
+    row = c.execute(
+        "SELECT audit_status, audit_opinion, audited_by, audited_at, items, stages FROM carbon_audit WHERE year=?",
+        (year,)).fetchone()
+    if not row:
+        items_json = json.dumps(DEFAULT_AUDIT_ITEMS, ensure_ascii=False)
+        stages_json = json.dumps(DEFAULT_STAGES, ensure_ascii=False)
+        c.execute("INSERT INTO carbon_audit (year, audit_status, items, stages, updated_at) VALUES (?,?,?,?,?)",
+                  (year, "pending", items_json, stages_json, NOW()))
+        conn.commit()
+        status, opinion, by, at, items, stages = "pending", None, None, None, DEFAULT_AUDIT_ITEMS, dict(DEFAULT_STAGES)
+    else:
+        status = row["audit_status"] or "pending"
+        opinion = row["audit_opinion"]
+        by = row["audited_by"]
+        at = row["audited_at"]
+        try:
+            items = json.loads(row["items"]) if row["items"] else DEFAULT_AUDIT_ITEMS
+        except Exception:
+            items = DEFAULT_AUDIT_ITEMS
+        try:
+            stages = json.loads(row["stages"]) if row["stages"] else dict(DEFAULT_STAGES)
+        except Exception:
+            stages = dict(DEFAULT_STAGES)
+        for k in STAGE_KEYS:
+            stages.setdefault(k, dict(DEFAULT_STAGES[k]))
+    conn.close()
+    return ok({
+        "year": year,
+        "download_url": "",
+        "materials": "",
+        "checklist": ["能源消费台账", "排放因子引用文件", "各月度排放计算底稿", "第三方核查报告模板"],
+        "status": status,
+        "audit_status": status,
+        "audit_status_text": AUDIT_STATUS_TEXT.get(status, status),
+        "items": items,
+        "stages": stages,
+        "audit_opinion": opinion,
+        "audited_by": by,
+        "audited_at": at,
+        "audit_files": AUDIT_FILES,
+        "last_audit_date": "",
+        "auditor": "",
+    })
+
+
+@router.post("/api/carbon/audit")
+async def carbon_audit_submit(payload: dict, _: str = Depends(require_perm("audit"))):
+    year = int(payload.get("year", 2026))
+    stage = payload.get("stage")
+    status = payload.get("status")
+    opinion = (payload.get("opinion") or "").strip()
+    items = payload.get("items")
+    by = payload.get("audited_by")
+    submit_org = (payload.get("submit_org") or "").strip()
+    submit_date = (payload.get("submit_date") or "").strip()
+    ensure_audit_table()
+    conn = get_db(); c = conn.cursor()
+    row = c.execute("SELECT stages, items FROM carbon_audit WHERE year=?", (year,)).fetchone()
+    if row:
+        try:
+            stages = json.loads(row["stages"]) if row["stages"] else {k: dict(DEFAULT_STAGES[k]) for k in STAGE_KEYS}
+        except Exception:
+            stages = {k: dict(DEFAULT_STAGES[k]) for k in STAGE_KEYS}
+        items_json = json.dumps(items, ensure_ascii=False) if isinstance(items, list) else row["items"]
+    else:
+        stages = {k: dict(DEFAULT_STAGES[k]) for k in STAGE_KEYS}
+        items_json = json.dumps(items, ensure_ascii=False) if isinstance(items, list) else json.dumps(DEFAULT_AUDIT_ITEMS, ensure_ascii=False)
+    for k in STAGE_KEYS:
+        stages.setdefault(k, dict(DEFAULT_STAGES[k]))
+    if stage in stages:
+        if status not in AUDIT_STATUS_TEXT:
+            return ok({"error": "invalid status"}, code=400)
+        stages[stage] = {
+            "status": status,
+            "opinion": opinion,
+            "by": by,
+            "at": NOW(),
+            "submit_org": submit_org or stages[stage].get("submit_org", ""),
+            "submit_date": submit_date or stages[stage].get("submit_date", ""),
+        }
+    overall = derive_overall(stages)
+    stages_json = json.dumps(stages, ensure_ascii=False)
+    if row:
+        c.execute(
+            "UPDATE carbon_audit SET audit_status=?, stages=?, items=COALESCE(?, items), "
+            "audited_by=?, audited_at=?, updated_at=? WHERE year=?",
+            (overall, stages_json, items_json, by, NOW(), NOW(), year))
+    else:
+        c.execute(
+            "INSERT INTO carbon_audit (year, audit_status, audit_opinion, audited_by, audited_at, items, stages, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (year, overall, opinion, by, NOW(), items_json, stages_json, NOW()))
+    conn.commit(); conn.close()
+    return ok({"message": "已保存核查结论", "year": year, "stage": stage, "audit_status": overall})

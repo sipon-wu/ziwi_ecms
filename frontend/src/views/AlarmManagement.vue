@@ -22,6 +22,10 @@
             <th>报警等级</th>
             <th>报警信息</th>
             <th>状态</th>
+            <th v-if="activeTab === 'history'">处理意见</th>
+            <th v-if="activeTab === 'history'">处理人</th>
+            <th v-if="activeTab === 'history'">处理时间</th>
+            <th>操作</th>
           </tr>
         </thead>
         <tbody>
@@ -36,9 +40,15 @@
             </td>
             <td>{{ a.alarm_msg }}</td>
             <td>
-              <span class="status-badge" :class="a.status === 'active' ? 'status-active' : 'status-resolved'">
+              <span class="status-badge" :class="statusClass(a.status)">
                 {{ a.status === 'active' ? '未处理' : a.status === 'pending' ? '待确认' : '已处理' }}
               </span>
+            </td>
+            <td v-if="activeTab === 'history'" class="handle-cell">{{ a.handle_result || '—' }}</td>
+            <td v-if="activeTab === 'history'">{{ a.handled_by || '—' }}</td>
+            <td v-if="activeTab === 'history'">{{ a.handled_at || '—' }}</td>
+            <td>
+              <button class="btn btn-sm btn-primary" @click="openHandle(a)">处理</button>
             </td>
           </tr>
         </tbody>
@@ -132,6 +142,37 @@
         </form>
       </div>
     </div>
+
+    <!-- 处理报警弹窗 -->
+    <div class="modal-overlay" v-if="showHandle" @click.self="showHandle = false">
+      <div class="modal">
+        <h3>处理报警</h3>
+        <div class="form-group">
+          <label>报警信息</label>
+          <div class="readonly-box">{{ handleForm.alarm_msg }}</div>
+        </div>
+        <div class="form-group">
+          <label>处理状态</label>
+          <select v-model="handleForm.status">
+            <option value="pending">待确认（处理中）</option>
+            <option value="resolved">已处理</option>
+            <option value="active">重新打开</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>处理意见</label>
+          <textarea v-model="handleForm.result" rows="3" placeholder="请填写处理说明 / 结果"></textarea>
+        </div>
+        <div class="form-group">
+          <label>处理人</label>
+          <input :value="currentUser" disabled />
+        </div>
+        <div class="modal-btns">
+          <button type="button" class="btn btn-cancel" @click="showHandle = false">取消</button>
+          <button type="button" class="btn btn-primary" @click="submitHandle">保存</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -153,6 +194,41 @@ const newRule = ref({
   threshold: 0,
   level: 'warning'
 })
+
+const currentUser = ref('操作员')
+try {
+  currentUser.value = JSON.parse(localStorage.getItem('user') || '{}').username || '操作员'
+} catch (e) { /* ignore */ }
+const showHandle = ref(false)
+const handleForm = ref({ id: null, alarm_msg: '', status: 'resolved', result: '' })
+
+function statusClass(s) {
+  return s === 'active' ? 'status-active' : s === 'pending' ? 'status-pending' : 'status-resolved'
+}
+
+function openHandle(a) {
+  handleForm.value = {
+    id: a.id,
+    alarm_msg: a.alarm_msg,
+    status: a.status === 'active' ? 'pending' : (a.status || 'resolved'),
+    result: a.handle_result || ''
+  }
+  showHandle.value = true
+}
+
+async function submitHandle() {
+  const resp = await store.postJSONRaw(`/api/monitoring/alarms/${handleForm.value.id}/handle`, {
+    status: handleForm.value.status,
+    handle_result: handleForm.value.result,
+    handled_by: currentUser.value
+  })
+  showHandle.value = false
+  if (resp && resp.code === 0) {
+    switchTab(activeTab.value)
+  } else {
+    alert(resp?.message || '处理保存失败')
+  }
+}
 
 async function switchTab(tab) {
   activeTab.value = tab
@@ -208,6 +284,11 @@ td { color:#333 }
 .status-badge { display:inline-block; padding:3px 10px; border-radius:10px; font-size:12px; font-weight:600 }
 .status-active { background:#fff1f0; color:#e74c3c }
 .status-resolved { background:#e6f7ec; color:#00a854 }
+.status-pending { background:#fff7e6; color:#f39c12 }
+
+.btn-sm { padding:5px 12px; font-size:12px }
+.readonly-box { padding:8px 12px; background:#f7f8fa; border:1px solid #e8eaed; border-radius:6px; font-size:13px; color:#333 }
+.handle-cell { max-width:260px; white-space:pre-wrap; word-break:break-word; color:#555 }
 
 .empty { text-align:center; padding:40px; color:#aaa; font-size:13px }
 

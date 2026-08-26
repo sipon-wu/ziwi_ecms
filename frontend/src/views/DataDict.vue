@@ -35,6 +35,7 @@ const dictTabs = ref([
   {code:'DEVICE_TYPE',name:'设备类型',desc:'管理设备分类'},
   {code:'ENERGY_TYPE',name:'能源类型',desc:'管理能源种类'},
   {code:'EMISSION_SOURCE',name:'排放源',desc:'管理碳排放源类别'},
+  {code:'POLLUTION_TYPE',name:'污染类型',desc:'管理污染性输出(ISO 14001输出要素)'},
   {code:'PRODUCT_MODEL',name:'产品型号',desc:'管理产品目录'},
 ])
 const activeTab=ref('DEVICE_TYPE'),activeDesc=ref(''),items=ref([]),showAdd=ref(false)

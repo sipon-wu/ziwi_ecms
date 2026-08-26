@@ -3,8 +3,8 @@
     <!-- 左侧菜单 #212529 -->
     <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
       <div class="sidebar-logo">
-        <img :src="logoUrl" alt="logo" class="logo-img" />
-        <span v-show="!sidebarCollapsed" class="logo-title">知微能碳管理</span>
+        <img :src="brand.appLogo" alt="logo" class="logo-img" />
+        <span v-show="!sidebarCollapsed" class="logo-title">{{ brand.appSidebarTitle }}</span>
       </div>
       <nav class="sidebar-nav">
         <template v-for="menu in menuTree" :key="menu.id">
@@ -22,7 +22,8 @@
         </template>
       </nav>
       <div class="sidebar-footer" v-show="!sidebarCollapsed">
-        <span>© 2026 知微  版权所有</span>
+        <img :src="brand.appFooterLogo" class="footer-logo" alt="footer logo" />
+        <span class="copyright">©{{ brand.appCopyrightOwner }}<span class="sep">|</span><a v-if="brand.appIcp" :href="'https://beian.miit.gov.cn'" target="_blank" rel="noopener" class="icp">{{ brand.appIcp }}</a></span>
       </div>
     </aside>
 
@@ -35,7 +36,7 @@
             <span class="collapse-btn" @click="sidebarCollapsed=!sidebarCollapsed">
               <svg viewBox="0 0 20 16" width="18" height="14"><path d="M0 1h20M0 8h20M0 15h20" fill="none" stroke="#666" stroke-width="2"/></svg>
             </span>
-            <span class="top-title">德耐尔绿色工厂ECMS系统</span>
+            <span class="top-title">{{ brand.appTitle }}</span>
           </div>
           <div class="top-right">
             <span class="top-icon" title="搜索">
@@ -82,7 +83,8 @@
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { hasPerm } from '../auth-permissions'
-const logoUrl = import.meta.env.BASE_URL + 'ziwilogo.png'
+import { useBrandStore } from '../store/brand'
+const brand = useBrandStore()
 
 const route = useRoute()
 const router = useRouter()
@@ -247,6 +249,8 @@ const allMenuTree = [
       { id: 'sys_user', path: '/system/user', label: '用户管理' },
       { id: 'sys_config', path: '/system/config', label: '参数配置' },
       { id: 'sys_dict', path: '/system/dict', label: '数据字典' },
+      { id: 'sys_device', path: '/system/device', label: '设备档案' },
+      { id: 'sys_check', path: '/system/check', label: '数据质量校验' },
       { id: 'sys_datasource', path: '/system/datasource', label: '数据源管理' },
       { id: 'sys_import', path: '/system/import', label: '数据导入' },
       { id: 'sys_notify', path: '/system/notify', label: '通知配置' },
@@ -261,6 +265,8 @@ const PERM_FOR_PATH = {
   '/system/user': 'user_manage',
   '/system/config': 'system_config',
   '/system/dict': 'user_manage',
+  '/system/device': 'user_manage',
+  '/system/check': 'user_manage',
   '/system/datasource': 'user_manage',
   '/system/import': 'user_manage',
   '/system/notify': 'user_manage',
@@ -384,14 +390,18 @@ function tick() { now.value = new Date().toLocaleString('zh-CN', { hour12: false
 .nav-submenu .nav-item.sub { animation:slideIn 0.2s ease }
 @keyframes slideIn { from{opacity:0;transform:translateY(-4px)} to{opacity:1;transform:translateY(0)} }
 
-/* 底部版权 — #444C53 居中 */
+/* 底部版权 — #444C53 居中，logo + 文案 行内 */
 .sidebar-footer {
-  padding: 10px 18px; font-size:11px; color: #444C53;
+  display:flex; align-items:center; justify-content:center; gap:6px;
+  padding: 8px 10px; font-size:11px; color: #444C53;
   border-top: 1px solid rgba(255,255,255,0.04);
-  text-align: center;
-  opacity: 0.7;
+  opacity: 0.75;
 }
-.sidebar-footer span { display:block }
+.sidebar-footer .footer-logo { height: 16px; width: auto; display:inline-block; opacity: 0.3; vertical-align: middle }
+.sidebar-footer .copyright { display:inline-flex; align-items:center; gap:2px; vertical-align: middle; white-space: nowrap }
+.sidebar-footer .sep { margin: 0 2px; opacity: 0.6 }
+.sidebar-footer .icp { font-size:10px; color:#5b6a72; text-decoration:none }
+.sidebar-footer .icp:hover { text-decoration:underline; color:#7e8b92 }
 
 /* ========== 主区域 ========== */
 .main-area { flex:1; display:flex; flex-direction:column; overflow:hidden; background:#f0f2f5 }

@@ -67,7 +67,8 @@ def init_database():
     c.execute('''CREATE TABLE IF NOT EXISTS alarms (
         id INTEGER PRIMARY KEY AUTOINCREMENT, device_group TEXT, meter_name TEXT,
         alarm_level TEXT, alarm_msg TEXT, current_value REAL, threshold_value REAL,
-        status TEXT DEFAULT 'active', created_at TEXT, resolved_at TEXT
+        status TEXT DEFAULT 'active', created_at TEXT, resolved_at TEXT,
+        handle_result TEXT, handled_by TEXT, handled_at TEXT
     )''')
 
     c.execute('''CREATE TABLE IF NOT EXISTS alarm_rules (
@@ -131,11 +132,16 @@ def simulate_energy():
         if 8 <= h < 20:  comp = 132 * np.random.uniform(0.6, 0.85)
         elif 20 <= h < 22: comp = 132 * np.random.uniform(0.45, 0.55)
         else: comp = 132 * np.random.uniform(0.35, 0.50)
+        # 偶发尖峰：真实工厂会偶发超阈值，约1%时段，用于演示报警触发（状态由人工处理，不在此预置）
+        if np.random.random() < 0.01:
+            comp = 132 * np.random.uniform(0.95, 1.18)
 
         # 铣床
         if 8 <= h < 20: mill = 55 * np.random.uniform(0.65, 0.95) * 4
         elif 20 <= h < 22: mill = 1.2 * 4 * np.random.uniform(0.8, 1.2)
         else: mill = 1.2 * 4 * np.random.uniform(0.5, 0.8)
+        if np.random.random() < 0.01:
+            mill = 55 * np.random.uniform(1.02, 1.20) * 4
 
         # CNC
         if (9 <= h < 12) or (13 <= h < 18): cnc = np.random.uniform(90, 120)
@@ -199,13 +205,13 @@ def generate_alarms(energy_records):
             alarms.append({'device_group': '双螺杆空压机组', 'meter_name': '空压机1#',
                            'alarm_level': 'warning', 'alarm_msg': f"功率{row['compressor_power_kw']}kW超120kW阈值",
                            'current_value': row['compressor_power_kw'], 'threshold_value': 120,
-                           'status': 'resolved' if np.random.random() < 0.95 else 'active',
+                           'status': 'active',
                            'created_at': ts, 'resolved_at': None})
         if row['milling_power_kw'] > 210:
             alarms.append({'device_group': '数控螺杆转子铣床', 'meter_name': '铣床2#',
                            'alarm_level': 'danger', 'alarm_msg': f"功率{row['milling_power_kw']}kW超210kW阈值",
                            'current_value': row['milling_power_kw'], 'threshold_value': 210,
-                           'status': 'resolved' if np.random.random() < 0.9 else 'active',
+                           'status': 'active',
                            'created_at': ts, 'resolved_at': None})
     return alarms
 
@@ -214,9 +220,9 @@ def populate_database(energy_records, device_records, prod_records, alarms):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
 
-    # 清空
+    # 清空（注意：system_config 不在此列，避免重跑模拟抹掉品牌/ICP 等配置，见下方 upsert 逻辑）
     for t in ['device_groups','energy_records','device_energy','production_data','alarms','alarm_rules',
-              'org_structure','system_config','operation_logs','emission_factors','carbon_quotas','optimization_tasks']:
+              'org_structure','operation_logs','emission_factors','carbon_quotas','optimization_tasks']:
         c.execute(f'DELETE FROM {t}')
 
     # 设备组
@@ -251,24 +257,17 @@ def populate_database(energy_records, device_records, prod_records, alarms):
         c.execute('INSERT INTO org_structure (id,name,parent_id,level) VALUES (?,?,?,?)',
                   (o['id'], o['name'], o['parent_id'], o['level']))
 
-    # 系统配置
+    # 系统配置（仅补充缺省键，保留已有配置如品牌/ICP 等，避免重跑抹掉品牌）
     configs = [
         ('peak_start', '08:00', '峰时开始'), ('peak_end', '20:00', '峰时结束'),
         ('emission_factor', '0.5566', '电网排放因子 kgCO2/kWh'),
         ('carbon_budget_monthly', '180', '月度碳预算 吨'), ('refresh_interval', '10', '实时刷新间隔 秒'),
         ('page_size', '20', '默认分页大小'), ('alarm_retention_days', '90', '告警保留天数'),
     ]
-    c.executemany('INSERT INTO system_config (config_key,config_value,description) VALUES (?,?,?)', configs)
+    for k, v, desc in configs:
+        c.execute('INSERT OR IGNORE INTO system_config (config_key,config_value,description) VALUES (?,?,?)', (k, v, desc))
 
-    # 操作日志
-    logs = [
-        ('admin', 'login', '系统', '管理员登录', '2026-05-06 08:00:00'),
-        ('admin', 'config', '报警规则', '修改空压机报警阈值130→120kW', '2026-05-06 09:15:00'),
-        ('admin', 'export', '碳排放报告', '导出2026年4月碳核算报告', '2026-05-06 14:30:00'),
-        ('zhangwei', 'login', '系统', '操作员登录', '2026-05-06 08:30:00'),
-        ('zhangwei', 'query', '能耗数据', '查询5月5日用能概况', '2026-05-06 10:00:00'),
-    ]
-    c.executemany('INSERT INTO operation_logs (username,action,target,details,created_at) VALUES (?,?,?,?,?)', logs)
+    # 操作日志：留空，不预置任何假演示日志（真实日志由用户操作产生）
 
     # 排放因子
     c.execute('INSERT INTO emission_factors (factor_type,value,effective_year) VALUES (?,?,?)', ('electricity', 0.5566, 2026))

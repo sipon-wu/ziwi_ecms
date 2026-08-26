@@ -2,6 +2,13 @@
   <router-view />
 </template>
 
+<script setup>
+import { onMounted } from 'vue'
+import { useBrandStore } from './store/brand'
+const brand = useBrandStore()
+onMounted(() => { brand.load() })
+</script>
+
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{

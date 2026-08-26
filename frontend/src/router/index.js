@@ -42,6 +42,8 @@ const routes = [
       { path: '/system/logs', name: 'OperationLogs', component: () => import('../views/OperationLogs.vue'), meta: { title: '操作日志' } },
       { path: '/system/import', name: 'DataImport', component: () => import('../views/DataImport.vue'), meta: { title: '数据导入' } },
       { path: '/system/dict', name: 'DataDict', component: () => import('../views/DataDict.vue'), meta: { title: '数据字典' } },
+      { path: '/system/device', name: 'DeviceProfile', component: () => import('../views/DeviceProfile.vue'), meta: { title: '设备档案' } },
+      { path: '/system/check', name: 'DataCheck', component: () => import('../views/DeviceCheck.vue'), meta: { title: '数据质量校验' } },
       { path: '/system/datasource', name: 'DataSourceConfig', component: () => import('../views/DataSourceConfig.vue'), meta: { title: '数据源管理' } },
       { path: '/system/notify', name: 'NotifyConfig', component: () => import('../views/NotifyConfig.vue'), meta: { title: '通知配置' } },
     ]

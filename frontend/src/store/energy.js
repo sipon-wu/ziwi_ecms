@@ -36,6 +36,15 @@ export const useEnergyStore = defineStore('energy', () => {
     return (await res.json()).data
   }
 
+  async function postJSONRaw(path, body) {
+    const res = await fetch(`${API}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    })
+    return await res.json()
+  }
+
   return { queryDate, summary, trend, ranking, realtime, alarms, currentRoute,
-           initDashboard, fetchRealtime, fetchAlarms, fetchJSONRaw, API }
+           initDashboard, fetchRealtime, fetchAlarms, fetchJSONRaw, postJSONRaw, API }
 })

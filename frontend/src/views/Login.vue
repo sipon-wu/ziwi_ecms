@@ -2,8 +2,8 @@
 <div class="login-page">
   <div class="login-card">
     <div class="login-header">
-      <img :src="logoUrl" class="login-logo" alt="logo" />
-      <h1>德耐尔绿色工厂ECMS系统</h1>
+      <img :src="brand.appLogo" class="login-logo" alt="logo" />
+      <h1>{{ brand.appTitle }}</h1>
     </div>
     <div class="login-form">
       <div class="field">
@@ -20,19 +20,24 @@
       </button>
     </div>
   </div>
+  <div class="login-footer">
+    <img :src="brand.appFooterLogo" class="footer-logo" alt="footer logo" />
+    <span class="copyright">©{{ brand.appCopyrightOwner }}<span class="sep">|</span><a v-if="brand.appIcp" :href="'https://beian.miit.gov.cn'" target="_blank" rel="noopener" class="icp">{{ brand.appIcp }}</a></span>
+  </div>
 </div>
 </template>
 
 <script setup>
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { useBrandStore } from '../store/brand'
 
 const router = useRouter()
+const brand = useBrandStore()
 const username = ref('admin')
 const password = ref('admin123')
 const error = ref('')
 const loading = ref(false)
-const logoUrl = '/ziwilogo.png'
 
 async function login() {
   if (!username.value || !password.value) { error.value = '请输入用户名和密码'; return }
@@ -86,4 +91,14 @@ async function login() {
 }
 .login-btn:hover { background: #0a5c5f }
 .login-btn:disabled { opacity: 0.6 }
+.login-footer {
+  position: fixed; bottom: 16px; left: 0; right: 0;
+  display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 6px;
+  color: rgba(255,255,255,0.75); font-size: 12px;
+}
+.login-footer .footer-logo { height: 18px; width: auto; opacity: 0.3; display: inline-block; vertical-align: middle }
+.login-footer .copyright { display: inline-flex; align-items: center; gap: 2px; vertical-align: middle; white-space: nowrap }
+.login-footer .sep { margin: 0 2px; opacity: 0.6 }
+.login-footer .icp { color: rgba(255,255,255,0.7); text-decoration: none; font-size: 11px }
+.login-footer .icp:hover { text-decoration: underline; color: #fff }
 </style>
