@@ -6,6 +6,17 @@ from datetime import datetime, timedelta
 router = APIRouter(tags=["驾驶舱"])
 
 
+@router.get("/api/dashboard/reference_date")
+def dashboard_reference_date():
+    """返回数据库中能耗数据的最新日期，作为前端“今天”的锚点，避免浏览器时钟与模拟数据日期错位导致页面空。"""
+    conn = get_db()
+    c = conn.cursor()
+    row = c.execute("SELECT MAX(date) FROM production_data").fetchone()
+    ref = row[0] if row and row[0] else datetime.now().strftime('%Y-%m-%d')
+    conn.close()
+    return ok({"date": ref})
+
+
 @router.get("/api/dashboard/summary")
 def dashboard_summary(date: str = Query(default=None)):
     if not date:

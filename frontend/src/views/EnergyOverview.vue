@@ -63,7 +63,12 @@ import * as echarts from 'echarts'
 
 function pad(n) { return String(n).padStart(2,'0') }
 function todayStr() { const d=new Date(); return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate()) }
-function pastDays(n) { const d=new Date(); d.setDate(d.getDate()-n); return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate()) }
+// 以数据库最新数据日为锚点，避免浏览器时钟与模拟数据日期错位导致页面空
+function shiftDate(base, n) {
+  const d = new Date(base + 'T00:00:00')
+  d.setDate(d.getDate() + n)
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+}
 
 const store = useEnergyStore()
 const loading = ref(true)
@@ -78,9 +83,10 @@ let chartInsDrill = null
 const selectedMonth = ref(null)
 const drillLoading = ref(false)
 
+const refDate = ref(todayStr())
 const dates = []
 for (let i = 1; i <= 7; i++) {
-  dates.push(`${pastDays(7-i)}`)
+  dates.push(shiftDate(refDate.value, -(7 - i)))
 }
 
 async function load() {
@@ -89,7 +95,11 @@ async function load() {
   let prod = null
   let monthly = null
   try {
-    intensity.value = await store.fetchJSONRaw(`/api/analysis/energy_intensity?start_date=${pastDays(6)}&end_date=${todayStr()}`)
+    const rd = await store.fetchJSONRaw('/api/dashboard/reference_date')
+    refDate.value = rd?.date || todayStr()
+    for (let i = 1; i <= 7; i++) dates[i - 1] = shiftDate(refDate.value, -(7 - i))
+
+    intensity.value = await store.fetchJSONRaw(`/api/analysis/energy_intensity?start_date=${shiftDate(refDate.value, -6)}&end_date=${refDate.value}`)
 
     for (const d of dates) {
       try {
