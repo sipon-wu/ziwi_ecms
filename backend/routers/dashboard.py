@@ -15,12 +15,18 @@ def dashboard_reference_date():
     """
     conn = get_db()
     c = conn.cursor()
-    row = c.execute("SELECT MAX(timestamp) FROM energy_records").fetchone()
+    # 用设备级时序(device_energy)的精确截止时间；其格式为 'YYYY-MM-DD HH:MM'（无秒），
+    # 需兼容解析。DNA 真实数据以此为准，能反映真实采集的最后时刻。
+    row = c.execute("SELECT MAX(timestamp) FROM device_energy").fetchone()
     conn.close()
     if not row or not row[0]:
         ref = datetime.now().strftime('%Y-%m-%d')
     else:
-        ts = datetime.strptime(row[0], '%Y-%m-%d %H:%M:%S')
+        ts_str = row[0]
+        try:
+            ts = datetime.strptime(ts_str, '%Y-%m-%d %H:%M:%S')
+        except ValueError:
+            ts = datetime.strptime(ts_str, '%Y-%m-%d %H:%M')
         if ts.hour >= 23 and ts.minute >= 50:
             ref = ts.strftime('%Y-%m-%d')
         else:
@@ -106,9 +112,9 @@ def dashboard_ranking(date: str = Query(default=None), limit: int = 10):
         date = datetime.now().strftime('%Y-%m-%d')
     conn = get_db()
     c = conn.cursor()
-    rows = c.execute("""SELECT de.device_name as group_name, g.rated_kw as rated_power, SUM(de.energy_kwh) as t, AVG(de.power_kw) as a
+    rows = c.execute("""SELECT de.device_name as group_name, d.rated_power as rated_power, SUM(de.energy_kwh) as t, AVG(de.power_kw) as a
         FROM device_energy de
-        LEFT JOIN device_groups g ON g.name = de.device_name
+        LEFT JOIN devices d ON d.id = de.device_id
         WHERE de.timestamp>=? AND de.timestamp<=?
         GROUP BY de.device_name ORDER BY t DESC LIMIT ?""",
                      (f"{date} 00:00:00", f"{date} 23:55:00", limit)).fetchall()
