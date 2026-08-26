@@ -118,14 +118,15 @@ def carbon_accounting(start_date: str = Query(default=D7), end_date: str = Query
 @router.get("/api/carbon/footprint")
 def product_footprint(product_model: str = Query(default="DV-15")):
     conn = get_db(); c = conn.cursor()
+    prod_date = c.execute("SELECT MAX(date) FROM production_data").fetchone()[0] or D1
     total_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                          (D1 + " 00:00:00", D1 + " 23:55:00")).fetchone()[0] or 0
-    units = c.execute("SELECT units_produced FROM production_data WHERE date='2026-05-06'").fetchone()
+                          (prod_date + " 00:00:00", prod_date + " 23:55:00")).fetchone()[0] or 0
+    units = c.execute("SELECT units_produced FROM production_data WHERE date=?", (prod_date,)).fetchone()
     units = units[0] if units else 8
     per_unit_kwh = total_kwh / units if units else 0
     conn.close()
     per_co2 = round(per_unit_kwh * CF, 2)
-    return ok({"product_model": product_model, "date": "2026-05-06", "units_produced": units,
+    return ok({"product_model": product_model, "date": prod_date, "units_produced": units,
                "footprint_kgco2": per_co2, "per_unit_kwh": round(per_unit_kwh, 2),
                "breakdown": [
                    {"stage": "原材料生产", "co2_kg": round(per_co2 * 0.45, 2), "ratio": 45},

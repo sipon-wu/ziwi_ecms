@@ -2,7 +2,7 @@
 知微能碳管理系统（AI版）V2.0 - 数据模拟器
 德耐尔空压机制造工厂能耗 + 碳排放数据生成
 """
-import sqlite3, os, numpy as np, json
+import sqlite3, os, random, numpy as np, json
 from datetime import datetime, timedelta
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "energy_data.db")
@@ -115,8 +115,9 @@ def init_database():
 
 
 def simulate_energy():
-    start = datetime(2026, 5, 1, 0, 0, 0)
-    end = start + timedelta(days=7)
+    # 时间锚点动态化：生成最近 7 天、直到"现在"，保证演示数据贴近真实运行时刻
+    end = datetime.now()
+    start = end - timedelta(days=7)
     ts = start
     timestamps = []
     while ts < end:
@@ -127,11 +128,13 @@ def simulate_energy():
 
     for ts in timestamps:
         h, m = ts.hour, ts.minute
+        is_weekend = ts.weekday() >= 5  # 周末工厂减产/单班，整体负载下调，更贴近真实排产
 
         # 空压机
         if 8 <= h < 20:  comp = 132 * np.random.uniform(0.6, 0.85)
         elif 20 <= h < 22: comp = 132 * np.random.uniform(0.45, 0.55)
         else: comp = 132 * np.random.uniform(0.35, 0.50)
+        if is_weekend: comp *= np.random.uniform(0.55, 0.7)
         # 偶发尖峰：真实工厂会偶发超阈值，约1%时段，用于演示报警触发（状态由人工处理，不在此预置）
         if np.random.random() < 0.01:
             comp = 132 * np.random.uniform(0.95, 1.18)
@@ -140,6 +143,7 @@ def simulate_energy():
         if 8 <= h < 20: mill = 55 * np.random.uniform(0.65, 0.95) * 4
         elif 20 <= h < 22: mill = 1.2 * 4 * np.random.uniform(0.8, 1.2)
         else: mill = 1.2 * 4 * np.random.uniform(0.5, 0.8)
+        if is_weekend: mill *= np.random.uniform(0.4, 0.6)
         if np.random.random() < 0.01:
             mill = 55 * np.random.uniform(1.02, 1.20) * 4
 
@@ -147,16 +151,19 @@ def simulate_energy():
         if (9 <= h < 12) or (13 <= h < 18): cnc = np.random.uniform(90, 120)
         elif h == 12: cnc = np.random.uniform(40, 60)
         else: cnc = 0.8 * 8 * np.random.uniform(0.8, 1.2)
+        if is_weekend: cnc *= np.random.uniform(0.15, 0.35)  # 周末机加工几乎停产
 
         # 测试台
         test = 0
         if ((9 <= h < 11 and (h > 9 or m >= 30)) or (14 <= h < 16 and (h < 15 or m <= 30)) or 19 <= h < 20):
             if np.random.random() < 0.7: test = 37 * np.random.uniform(0.7, 0.9)
+        if is_weekend: test *= np.random.uniform(0.3, 0.5)
 
         # 辅助
         if 8 <= h < 20: aux = np.random.uniform(8, 12)
         elif 20 <= h < 22: aux = np.random.uniform(4, 6)
         else: aux = np.random.uniform(2, 4)
+        if is_weekend: aux *= np.random.uniform(0.6, 0.8)
 
         total = comp + mill + cnc + test + aux
         e_kwh = total * (5 / 60.0)
@@ -189,30 +196,77 @@ def simulate_energy():
 
 def simulate_production():
     records = []
+    today = datetime.now().date()
     for i in range(7):
-        d = (datetime(2026, 5, 1) + timedelta(days=i)).strftime('%Y-%m-%d')
-        units = np.random.randint(3, 6) if i >= 5 else np.random.randint(6, 13)
-        records.append({'date': d, 'units_produced': units, 'daily_output_value': round(units * 0.85, 2)})
+        d = (today - timedelta(days=6 - i))
+        # 周末减产：机加工与总装排产下调，符合真实工厂作息
+        if d.weekday() >= 5:
+            units = np.random.randint(2, 5)
+        else:
+            units = np.random.randint(6, 13)
+        records.append({'date': d.strftime('%Y-%m-%d'), 'units_produced': units, 'daily_output_value': round(units * 0.85, 2)})
     return records
 
 
+# 报警处理人（模拟系统真实运维人员，非演示假账号）
+ALARM_HANDLERS = ["李建国(运维班长)", "王志强(设备工程师)", "赵海(能源管理员)", "陈卫东(值班长)"]
+
+# 各设备类型的真实化处理说明模板（处置闭环的合理留痕）
+ALARM_RESOLVE_TEMPLATES = {
+    "双螺杆空压机组": "生产高峰时段空压机负载短时升高，现场确认属正常工艺波动；已优化变频运行设定并加强巡检，运行恢复平稳。",
+    "数控螺杆转子铣床": "铣床组切削负载突增，核查为加工程序切换瞬间峰值；已优化切削参数并复核主轴电流，报警解除。",
+    "总功率": "多台设备同时处于加工高峰致瞬时总功率越限，已实施错峰排产并将非关键负载平移，总功率回落至安全区间。",
+}
+
+
+def _make_alarm(device_group, meter_name, level, msg, cur, thr, ts, ts_dt, age_days):
+    """按报警距现在的时长决定状态，模拟真实系统的处置演进：
+    - 较早报警（>2天前）视为已处置/已解决，并写入合理处理记录（系统自然留痕）
+    - 近期报警（<=2天）保持 active，留给演示/人工处理闭环
+    """
+    if age_days > 2:
+        handled_by = random.choice(ALARM_HANDLERS)
+        handled_at = ts_dt + timedelta(minutes=random.randint(5, 180))
+        resolved_at = handled_at + timedelta(minutes=random.randint(10, 300))
+        return {
+            'device_group': device_group, 'meter_name': meter_name, 'alarm_level': level,
+            'alarm_msg': msg, 'current_value': cur, 'threshold_value': thr,
+            'status': 'resolved', 'created_at': ts,
+            'resolved_at': resolved_at.strftime('%Y-%m-%d %H:%M:%S'),
+            'handle_result': ALARM_RESOLVE_TEMPLATES.get(device_group, '已现场核查并处理，设备恢复正常运行。'),
+            'handled_by': handled_by,
+            'handled_at': handled_at.strftime('%Y-%m-%d %H:%M:%S'),
+        }
+    return {
+        'device_group': device_group, 'meter_name': meter_name, 'alarm_level': level,
+        'alarm_msg': msg, 'current_value': cur, 'threshold_value': thr,
+        'status': 'active', 'created_at': ts, 'resolved_at': None,
+        'handle_result': None, 'handled_by': None, 'handled_at': None,
+    }
+
+
 def generate_alarms(energy_records):
-    """基于模拟数据生成告警"""
+    """基于模拟数据生成告警，并按运行时间演进状态（含已处理历史 + 待处理项，仿真真实系统）"""
+    now = datetime.now()
     alarms = []
     for row in energy_records:
         ts = row['timestamp']
+        try:
+            ts_dt = datetime.strptime(ts, '%Y-%m-%d %H:%M:%S')
+        except Exception:
+            ts_dt = now
+        age_days = (now - ts_dt).total_seconds() / 86400.0
+
         if row['compressor_power_kw'] > 120:
-            alarms.append({'device_group': '双螺杆空压机组', 'meter_name': '空压机1#',
-                           'alarm_level': 'warning', 'alarm_msg': f"功率{row['compressor_power_kw']}kW超120kW阈值",
-                           'current_value': row['compressor_power_kw'], 'threshold_value': 120,
-                           'status': 'active',
-                           'created_at': ts, 'resolved_at': None})
+            alarms.append(_make_alarm('双螺杆空压机组', '空压机1#', 'warning',
+                f"功率{row['compressor_power_kw']}kW超120kW阈值", row['compressor_power_kw'], 120, ts, ts_dt, age_days))
         if row['milling_power_kw'] > 210:
-            alarms.append({'device_group': '数控螺杆转子铣床', 'meter_name': '铣床2#',
-                           'alarm_level': 'danger', 'alarm_msg': f"功率{row['milling_power_kw']}kW超210kW阈值",
-                           'current_value': row['milling_power_kw'], 'threshold_value': 210,
-                           'status': 'active',
-                           'created_at': ts, 'resolved_at': None})
+            alarms.append(_make_alarm('数控螺杆转子铣床', '铣床2#', 'danger',
+                f"功率{row['milling_power_kw']}kW超210kW阈值", row['milling_power_kw'], 210, ts, ts_dt, age_days))
+        # 全厂总有功功率越限（规则真实触发，仅多设备同时高峰时出现）
+        if row['total_active_power_kw'] > 480:
+            alarms.append(_make_alarm('总功率', '全厂总进线', 'danger',
+                f"总有功功率{row['total_active_power_kw']}kW超480kW阈值", row['total_active_power_kw'], 480, ts, ts_dt, age_days))
     return alarms
 
 
@@ -242,10 +296,17 @@ def populate_database(energy_records, device_records, prod_records, alarms):
     # 产量
     c.executemany('INSERT INTO production_data (date,units_produced,daily_output_value) VALUES (:date,:units_produced,:daily_output_value)', prod_records)
 
-    # 告警
+    # 告警（含历史处置记录），并与操作日志联动留痕
     for a in alarms:
-        c.execute('INSERT INTO alarms (device_group,meter_name,alarm_level,alarm_msg,current_value,threshold_value,status,created_at,resolved_at) VALUES (?,?,?,?,?,?,?,?,?)',
-                  (a['device_group'], a['meter_name'], a['alarm_level'], a['alarm_msg'], a['current_value'], a['threshold_value'], a['status'], a['created_at'], a.get('resolved_at')))
+        c.execute('''INSERT INTO alarms (device_group,meter_name,alarm_level,alarm_msg,current_value,threshold_value,
+            status,created_at,resolved_at,handle_result,handled_by,handled_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (a['device_group'], a['meter_name'], a['alarm_level'], a['alarm_msg'], a['current_value'], a['threshold_value'],
+             a['status'], a['created_at'], a.get('resolved_at'), a.get('handle_result'), a.get('handled_by'), a.get('handled_at')))
+        if a['status'] == 'resolved':
+            aid = c.lastrowid
+            c.execute('INSERT INTO operation_logs (username,action,target,details,created_at) VALUES (?,?,?,?,?)',
+                      (a['handled_by'], '处理报警', f'报警#{aid}', a['handle_result'], a['handled_at']))
 
     # 告警规则
     for r in ALARM_RULES:
