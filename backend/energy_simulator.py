@@ -274,6 +274,147 @@ def generate_alarms(energy_records):
     return alarms
 
 
+def _make_alarm_active(device_group, meter_name, level, msg, cur, thr, ts):
+    """续写模式生成的报警：一律 active，留给演示/人工处理闭环（不预置处理记录）"""
+    return {'device_group': device_group, 'meter_name': meter_name, 'alarm_level': level,
+            'alarm_msg': msg, 'current_value': cur, 'threshold_value': thr,
+            'status': 'active', 'created_at': ts}
+
+
+def append_realtime():
+    """续写模式：在已有真实数据基础上，从最后时刻按真实设备结构续写到“今天”，绝不覆盖历史。
+    用于主站已同步 DNA 真实数据后的持续演示（保持实时跳动感）。"""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    dev_cnt = c.execute('SELECT COUNT(*) FROM device_energy').fetchone()[0]
+    if dev_cnt == 0:
+        # 无真实数据：交给全量模拟逻辑（main 分支处理）
+        conn.close()
+        return False
+
+    # 解析真实数据最后时刻（兼容有无秒两种格式）
+    max_ts = c.execute('SELECT MAX(timestamp) FROM device_energy').fetchone()[0] or ''
+    try:
+        max_dt = datetime.strptime(max_ts, '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        try:
+            max_dt = datetime.strptime(max_ts, '%Y-%m-%d %H:%M')
+        except ValueError:
+            max_dt = datetime.now() - timedelta(days=7)
+
+    now = datetime.now()
+    # 目标结束时刻：取“今天23:55”与“当前时刻”中较晚者，保证最后一日完整 + 延伸到现在
+    day_end = now.replace(hour=23, minute=55, second=0, microsecond=0)
+    target_end = max(now, day_end)
+    if max_dt >= target_end:
+        print("✅ 续写模式：数据已延伸到当前之后，无需补充")
+        conn.close()
+        return True
+
+    # 设备基线：每台设备的历史均值（按真实结构续写，结构 100% 一致）
+    devs = c.execute('''SELECT d.id, d.device_name, d.rated_power, wc.name
+        FROM devices d LEFT JOIN work_centers wc ON wc.id = d.work_center_id''').fetchall()
+    base = {}
+    for did, name, rp, wcname in devs:
+        r = c.execute('SELECT AVG(power_kw), AVG(power_factor) FROM device_energy WHERE device_id=?', (did,)).fetchone()
+        base[did] = (name, rp or 0, r[0] or 0, r[1] or 0.92, wcname or name)
+
+    # 全厂能耗历史时段均值（energy_records 的 5 个聚合列按小时基线）
+    hr_avg = {}
+    for h in range(24):
+        r = c.execute('''SELECT AVG(compressor_power_kw), AVG(milling_power_kw), AVG(cnc_power_kw),
+            AVG(testbench_power_kw), AVG(aux_power_kw)
+            FROM energy_records WHERE CAST(substr(timestamp, 12, 2) AS INTEGER) = ?''', (h,)).fetchone()
+        hr_avg[h] = r
+
+    conn.close()
+
+    # 生成续写区间（5 分钟粒度）
+    ts = max_dt + timedelta(minutes=5)
+    dev_rows, er_rows, alarms = [], [], []
+    while ts <= target_end:
+        h = ts.hour
+        is_weekend = ts.weekday() >= 5
+        wf = 0.55 if is_weekend else 1.0
+        ts_str = ts.strftime('%Y-%m-%d %H:%M')
+
+        # 逐设备续写
+        for did, (name, rp, avgp, pf0, wcname) in base.items():
+            if avgp <= 0:
+                continue
+            p = avgp * np.random.uniform(0.85, 1.15) * wf
+            # 偶发尖峰：约 1% 时段超额定功率，用于演示报警触发（状态由人工处理）
+            if rp > 0 and np.random.random() < 0.01:
+                p = rp * np.random.uniform(1.05, 1.25)
+            pf = round(np.random.uniform(0.88, 0.95), 2)
+            cur = round(p * 1000 / (380 * 1.732 * pf), 2) if p > 0 else 0
+            dev_rows.append((ts_str, did, name, round(p, 2), round(p * 5 / 60.0, 4), cur, 380, pf))
+            if rp > 0 and p > rp * 1.05:
+                alarms.append(_make_alarm_active(wcname, name, 'warning',
+                    f"{name}功率{round(p,1)}kW超额定{rp}kW阈值", round(p, 2), rp, ts_str))
+
+        # 全厂聚合续写（基于历史时段均值，量级与真实一致）
+        ha = hr_avg.get(h, (0, 0, 0, 0, 0))
+        comp = (ha[0] or 0) * np.random.uniform(0.9, 1.1)
+        mill = (ha[1] or 0) * np.random.uniform(0.9, 1.1)
+        cnc = (ha[2] or 0) * np.random.uniform(0.9, 1.1)
+        test = (ha[3] or 0) * np.random.uniform(0.9, 1.1)
+        aux = (ha[4] or 0) * np.random.uniform(0.9, 1.1)
+        total = comp + mill + cnc + test + aux
+        er_rows.append((ts_str, round(total, 2), round(comp, 2), round(mill, 2), round(cnc, 2),
+                        round(test, 2), round(aux, 2), round(total * 5 / 60.0, 4),
+                        round(np.random.uniform(0.88, 0.95), 2),
+                        round(total * 1000 / (380 * 1.732 * 0.92), 2), 380))
+        if total > 480:
+            alarms.append(_make_alarm_active('总功率', '全厂总进线', 'danger',
+                f"总有功功率{round(total,1)}kW超480kW阈值", round(total, 2), 480, ts_str))
+
+        ts += timedelta(minutes=5)
+
+    # 写入（仅追加，绝不 DELETE）
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    if dev_rows:
+        c.executemany('''INSERT INTO device_energy (timestamp, device_id, device_name, power_kw, energy_kwh,
+            current_a, voltage_v, power_factor) VALUES (?,?,?,?,?,?,?,?)''', dev_rows)
+    if er_rows:
+        c.executemany('''INSERT INTO energy_records (timestamp, total_active_power_kw, compressor_power_kw,
+            milling_power_kw, cnc_power_kw, testbench_power_kw, aux_power_kw, total_energy_kwh,
+            power_factor, phase_current_a, phase_voltage_v) VALUES (?,?,?,?,?,?,?,?,?,?,?)''', er_rows)
+    for a in alarms:
+        c.execute('''INSERT INTO alarms (device_group, meter_name, alarm_level, alarm_msg, current_value,
+            threshold_value, status, created_at) VALUES (?,?,?,?,?,?,?,?)''',
+            (a['device_group'], a['meter_name'], a['alarm_level'], a['alarm_msg'],
+             a['current_value'], a['threshold_value'], 'active', a['created_at']))
+
+    # 产量：若“今天”还不在表中则补（真实产量已到 8-31 时不会重复；INSERT OR IGNORE 兜底）
+    today = now.strftime('%Y-%m-%d')
+    if not c.execute('SELECT 1 FROM production_data WHERE date=?', (today,)).fetchone():
+        units = np.random.randint(2, 5) if now.weekday() >= 5 else np.random.randint(6, 13)
+        c.execute('INSERT OR IGNORE INTO production_data (date, units_produced, daily_output_value) VALUES (?,?,?)',
+                  (today, units, round(units * 0.85, 2)))
+
+    # 模拟器私有表：若为空则补默认（不删已有真实/历史数据）
+    if not c.execute('SELECT 1 FROM emission_factors').fetchone():
+        c.execute('INSERT INTO emission_factors (factor_type, value, effective_year) VALUES (?,?,?)', ('electricity', 0.5566, 2026))
+    if not c.execute('SELECT 1 FROM carbon_quotas').fetchone():
+        c.execute('INSERT INTO carbon_quotas (year, total_quota_ton, used_ton, org_id) VALUES (?,?,?,?)', (2026, 2200, 980, 1))
+        c.execute('INSERT INTO carbon_quotas (year, total_quota_ton, used_ton, org_id) VALUES (?,?,?,?)', (2026, 1800, 820, 2))
+    if not c.execute('SELECT 1 FROM optimization_tasks').fetchone():
+        tasks = [
+            ('空压机组变频改造', '将2#空压机改为变频控制，预计节能15%', 28500, '双螺杆空压机组', 'pending'),
+            ('铣床主轴优化', '优化铣床切削参数，减少空载时间', 12600, '数控螺杆转子铣床', 'in_progress'),
+            ('车间照明LED替换', '1号厂房灯具升级为LED', 8400, '辅助设备（焊接/喷漆/照明）', 'pending'),
+        ]
+        c.executemany('''INSERT INTO optimization_tasks (title, suggestion, expected_saving_kwh, device_group, status, created_at)
+            VALUES (?,?,?,?,?,datetime("now"))''', tasks)
+
+    conn.commit()
+    print(f"✅ 续写模式完成: 新增设备记录 {len(dev_rows)} 条 | 全厂记录 {len(er_rows)} 条 | 报警 {len(alarms)} 条")
+    conn.close()
+    return True
+
+
 def populate_database(energy_records, device_records, prod_records, alarms):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -360,6 +501,19 @@ def main():
     print("  知微能碳管理系统（AI版）V2.0 - 数据模拟器")
     print("=" * 60)
     init_database()
+
+    # 检测是否已有真实数据（主站已同步 DNA 真实数据时 device_energy 非空）
+    conn = sqlite3.connect(DB_PATH)
+    has_real = conn.execute('SELECT COUNT(*) FROM device_energy').fetchone()[0] > 0
+    conn.close()
+
+    if has_real:
+        print("🔍 检测到已有真实数据，进入【续写模式】（保留历史，仅追加到当前时刻）")
+        append_realtime()
+        print("\n✅ 续写完成！真实历史已保留，近期数据已补充到当前时刻。")
+        return
+
+    # 无真实数据：走原全量模拟（清空重建）
     print("[1/3] 模拟能耗数据...")
     er, dr = simulate_energy()
     print(f"  总记录: {len(er)} 条 | 设备记录: {len(dr)} 条")
