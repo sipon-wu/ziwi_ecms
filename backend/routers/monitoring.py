@@ -23,13 +23,12 @@ def monitoring_current(view: str = "groups"):
     de_latest = c.execute("SELECT MAX(timestamp) FROM device_energy").fetchone()[0] or latest
 
     if view == "groups":
-        rows = c.execute("""SELECT wc.name, wc.rated_power,
+        rows = c.execute("""SELECT de.device_name as name, g.rated_kw as rated_power,
             SUM(de.power_kw) as total_pw, AVG(de.power_kw) as avg_pw,
             AVG(de.power_factor) as avg_pf, SUM(de.current_a) as total_a
             FROM device_energy de
-            JOIN devices d ON d.id = de.device_id
-            JOIN work_centers wc ON wc.id = d.work_center_id
-            WHERE de.timestamp=? GROUP BY wc.name ORDER BY total_pw DESC""",
+            LEFT JOIN device_groups g ON g.name = de.device_name
+            WHERE de.timestamp=? GROUP BY de.device_name ORDER BY total_pw DESC""",
                          (de_latest,)).fetchall()
         devices = [{"name": r['name'], "active_power_kw": round(r['total_pw'], 2),
                      "rated_power_kw": r['rated_power'] or 0,

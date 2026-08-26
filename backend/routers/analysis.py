@@ -46,15 +46,9 @@ def analysis_benchmark(device_group: str = Query(default=None), date: str = Quer
         name = work_centers[0] if work_centers else "001-喷油螺杆大机组"
     rated = c.execute("SELECT rated_kw FROM device_groups WHERE name=?", (name,)).fetchone()
     rated_kw = rated['rated_kw'] if rated else 132
-    # 通过设备关联查询该工作中心的平均功率
-    avg_pwr = c.execute("""SELECT AVG(de.power_kw) FROM device_energy de
-        JOIN devices d ON d.id = de.device_id
-        JOIN work_centers wc ON wc.id = d.work_center_id
-        WHERE wc.name=? AND de.timestamp>=? AND de.timestamp<=?""",
+    # 通过设备名直接查询该设备组的平均功率
+    avg_pwr = c.execute("SELECT AVG(power_kw) FROM device_energy WHERE device_name=? AND timestamp>=? AND timestamp<=?",
                         (name, f"{date} 00:00:00", f"{date} 23:55:00")).fetchone()[0] or 0
-    if not avg_pwr:
-        avg_pwr = c.execute("SELECT AVG(power_kw) FROM device_energy WHERE device_name=? AND timestamp>=? AND timestamp<=?",
-                            (name, f"{date} 00:00:00", f"{date} 23:55:00")).fetchone()[0] or 0
     conn.close()
     load_rate = round(avg_pwr / rated_kw * 100, 1) if rated_kw else 0
     level = "一级能效" if load_rate >= 75 else ("二级能效" if load_rate >= 60 else "待提升")
@@ -66,12 +60,10 @@ def analysis_benchmark(device_group: str = Query(default=None), date: str = Quer
 @router.get("/api/analysis/balance")
 def energy_balance(date: str = Query(default=D1)):
     conn = get_db(); c = conn.cursor()
-    rows = c.execute("""SELECT wc.name as group_name, SUM(de.energy_kwh) as t
+    rows = c.execute("""SELECT de.device_name as group_name, SUM(de.energy_kwh) as t
         FROM device_energy de
-        JOIN devices d ON d.id = de.device_id
-        JOIN work_centers wc ON wc.id = d.work_center_id
         WHERE de.timestamp>=? AND de.timestamp<=?
-        GROUP BY wc.name ORDER BY t DESC""",
+        GROUP BY de.device_name ORDER BY t DESC""",
                      (f"{date} 00:00:00", f"{date} 23:55:00")).fetchall()
     total = sum(r['t'] for r in rows) if rows else 0
     conn.close()
@@ -156,18 +148,15 @@ def monthly_device_energy(year: int = Query(default=2026), month: int = Query(de
     conn = get_db(); c = conn.cursor()
     m = str(month).zfill(2)
     like = f"{year}-{m}-%"
-    rows = c.execute("""SELECT de.device_id,
-                               MAX(d.device_name) AS device_name,
-                               MAX(d.device_code) AS device_code,
+    rows = c.execute("""SELECT de.device_name AS device_name,
                                SUM(de.energy_kwh) AS k
                         FROM device_energy de
-                        LEFT JOIN devices d ON d.id = de.device_id
                         WHERE de.timestamp LIKE ?
-                        GROUP BY de.device_id
+                        GROUP BY de.device_name
                         ORDER BY k DESC""", (like,)).fetchall()
-    devices = [{"device_id": r['device_id'],
+    devices = [{"device_id": None,
                 "device_name": r['device_name'],
-                "device_code": r['device_code'],
+                "device_code": r['device_name'],
                 "energy_kwh": round(r['k'] or 0, 2)} for r in rows]
     conn.close()
     return ok({"year": year, "month": month, "devices": devices})

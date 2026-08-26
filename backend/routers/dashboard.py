@@ -84,12 +84,11 @@ def dashboard_ranking(date: str = Query(default=None), limit: int = 10):
         date = datetime.now().strftime('%Y-%m-%d')
     conn = get_db()
     c = conn.cursor()
-    rows = c.execute("""SELECT wc.name as group_name, wc.rated_power, SUM(de.energy_kwh) as t, AVG(de.power_kw) as a
+    rows = c.execute("""SELECT de.device_name as group_name, g.rated_kw as rated_power, SUM(de.energy_kwh) as t, AVG(de.power_kw) as a
         FROM device_energy de
-        JOIN devices d ON d.id = de.device_id
-        JOIN work_centers wc ON wc.id = d.work_center_id
+        LEFT JOIN device_groups g ON g.name = de.device_name
         WHERE de.timestamp>=? AND de.timestamp<=?
-        GROUP BY wc.name ORDER BY t DESC LIMIT ?""",
+        GROUP BY de.device_name ORDER BY t DESC LIMIT ?""",
                      (f"{date} 00:00:00", f"{date} 23:55:00", limit)).fetchall()
     total = sum(r['t'] for r in rows) if rows else 0
     conn.close()
