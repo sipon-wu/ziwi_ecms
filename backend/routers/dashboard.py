@@ -8,12 +8,23 @@ router = APIRouter(tags=["驾驶舱"])
 
 @router.get("/api/dashboard/reference_date")
 def dashboard_reference_date():
-    """返回数据库中能耗数据的最新日期，作为前端“今天”的锚点，避免浏览器时钟与模拟数据日期错位导致页面空。"""
+    """返回数据库中“有完整数据”的最新日期，作为前端“今天”的锚点。
+
+    模拟器不会持续写入，若直接返回数据最后一日，可能只有零星几个点（如凌晨 00:55），
+    导致趋势图当日曲线后半段为空。因此当最新日未到 23:50 时，退回到前一天作为演示“今天”。
+    """
     conn = get_db()
     c = conn.cursor()
-    row = c.execute("SELECT MAX(date) FROM production_data").fetchone()
-    ref = row[0] if row and row[0] else datetime.now().strftime('%Y-%m-%d')
+    row = c.execute("SELECT MAX(timestamp) FROM energy_records").fetchone()
     conn.close()
+    if not row or not row[0]:
+        ref = datetime.now().strftime('%Y-%m-%d')
+    else:
+        ts = datetime.strptime(row[0], '%Y-%m-%d %H:%M:%S')
+        if ts.hour >= 23 and ts.minute >= 50:
+            ref = ts.strftime('%Y-%m-%d')
+        else:
+            ref = (ts - timedelta(days=1)).strftime('%Y-%m-%d')
     return ok({"date": ref})
 
 

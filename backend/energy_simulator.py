@@ -115,12 +115,14 @@ def init_database():
 
 
 def simulate_energy():
-    # 时间锚点动态化：生成最近 7 天、直到"现在"，保证演示数据贴近真实运行时刻
-    end = datetime.now()
-    start = end - timedelta(days=7)
+    # 时间锚点动态化：生成最近 7 个完整日到今天结束，保证演示数据完整、不随运行时刻截断。
+    # 这样无论模拟器何时运行，"今天"总是有 24 小时数据，趋势图不会后半段为空。
+    now = datetime.now()
+    end = now.replace(hour=23, minute=55, second=0, microsecond=0)
+    start = (end - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
     ts = start
     timestamps = []
-    while ts < end:
+    while ts <= end:
         timestamps.append(ts)
         ts += timedelta(minutes=5)
 
@@ -247,7 +249,9 @@ def _make_alarm(device_group, meter_name, level, msg, cur, thr, ts, ts_dt, age_d
 
 def generate_alarms(energy_records):
     """基于模拟数据生成告警，并按运行时间演进状态（含已处理历史 + 待处理项，仿真真实系统）"""
-    now = datetime.now()
+    # 用数据窗口最后时刻作为“现在”锚点，避免模拟器运行时刻与生成数据时间错位，
+    # 导致深夜时段的报警被误判为未来发生。
+    now = datetime.strptime(energy_records[-1]['timestamp'], '%Y-%m-%d %H:%M:%S') if energy_records else datetime.now()
     alarms = []
     for row in energy_records:
         ts = row['timestamp']
