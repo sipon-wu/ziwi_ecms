@@ -74,17 +74,21 @@ CF = 0.5566
 
 
 @router.get("/api/carbon/accounting")
-def carbon_accounting(start_date: str = Query(default=D7), end_date: str = Query(default=D1), scope: str = "1,2"):
+def carbon_accounting(start_date: str = Query(default=D7), end_date: str = Query(default=D1), scope: str = "1,2,3"):
     conn = get_db(); c = conn.cursor()
-    total_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                          (f"{start_date} 00:00:00", f"{end_date} 23:55:00")).fetchone()[0] or 0
-    # 从 daily_energy 获取各能源类型的月累计值
-    total_co2 = total_kwh * 0.5566
+    # 统一以 daily_energy 分项(各能源类型×排放因子)为唯一口径，headline 与分项保持一致
+    # scope 生效：范围1=柴油/汽油/水, 范围2=电力, 范围3 当前无数据
+    scope_map = {'1': ['diesel', 'gasoline', 'water'], '2': ['electricity'], '3': []}
+    wanted = set()
+    for s in str(scope).replace(' ', '').split(','):
+        wanted |= set(scope_map.get(s, []))
+    if not wanted:  # 未匹配到任何范围时回退展示全部可用类型
+        wanted = {'electricity', 'diesel', 'gasoline', 'water'}
     rows = c.execute("""SELECT energy_type, SUM(value) as total FROM daily_energy
         WHERE date>=? AND date<=? GROUP BY energy_type""",
                      (start_date, end_date)).fetchall()
     db_vals = {r['energy_type']: r['total'] or 0 for r in rows}
-    
+
     ALL_TYPES = [
         ('electricity', '电力', 'kWh', 0.5566),
         ('diesel', '柴油', 'L', 2.63),
@@ -99,6 +103,8 @@ def carbon_accounting(start_date: str = Query(default=D7), end_date: str = Query
     ]
     energy_types = []
     for etype, label, unit, factor in ALL_TYPES:
+        if etype not in wanted:
+            continue
         val = db_vals.get(etype, 0)
         co2 = val * factor if factor else 0
         energy_types.append({
@@ -109,7 +115,10 @@ def carbon_accounting(start_date: str = Query(default=D7), end_date: str = Query
     break_co2 = sum(e['co2_kg'] for e in energy_types)
     for e in energy_types:
         e['ratio_pct'] = round(e['co2_kg'] / break_co2 * 100, 1) if break_co2 else 0
-    return ok({"period": f"{start_date} ~ {end_date}", "total_kwh": round(total_kwh, 2),
+    # headline 与分项一致（不再用总能耗×电力因子的双口径）
+    total_co2 = break_co2
+    total_kwh = round(db_vals.get('electricity', 0), 2)
+    return ok({"period": f"{start_date} ~ {end_date}", "scope": scope, "total_kwh": total_kwh,
                "total_co2_kg": round(total_co2, 2), "total_co2_ton": round(total_co2 / 1000, 4),
                "source_breakdown": energy_types})
 
@@ -118,7 +127,8 @@ def carbon_accounting(start_date: str = Query(default=D7), end_date: str = Query
 @router.get("/api/carbon/footprint")
 def product_footprint(product_model: str = Query(default="DV-15")):
     conn = get_db(); c = conn.cursor()
-    prod_date = c.execute("SELECT MAX(date) FROM production_data").fetchone()[0] or D1
+    # 取 production_data 中且在 energy_records 有对应能耗数据的最后一天（避免选到无能耗的日期导致单位碳足迹为 0）
+    prod_date = c.execute("SELECT MAX(p.date) FROM production_data p WHERE p.date IN (SELECT date(timestamp) FROM energy_records)").fetchone()[0] or D1
     total_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
                           (prod_date + " 00:00:00", prod_date + " 23:55:00")).fetchone()[0] or 0
     units = c.execute("SELECT units_produced FROM production_data WHERE date=?", (prod_date,)).fetchone()
@@ -126,14 +136,18 @@ def product_footprint(product_model: str = Query(default="DV-15")):
     per_unit_kwh = total_kwh / units if units else 0
     conn.close()
     per_co2 = round(per_unit_kwh * CF, 2)
+    # 单位产品碳足迹(footprint_kgco2)基于真实产量与能耗计算；
+    # 阶段拆分比例当前无产品级阶段活动数据支撑，为示意估算（明确标注，避免误导）
+    breakdown = [
+        {"stage": "原材料生产", "co2_kg": round(per_co2 * 0.45, 2), "ratio": 45},
+        {"stage": "加工制造", "co2_kg": round(per_co2 * 0.35, 2), "ratio": 35},
+        {"stage": "组装测试", "co2_kg": round(per_co2 * 0.15, 2), "ratio": 15},
+        {"stage": "包装物流", "co2_kg": round(per_co2 * 0.05, 2), "ratio": 5},
+    ]
     return ok({"product_model": product_model, "date": prod_date, "units_produced": units,
                "footprint_kgco2": per_co2, "per_unit_kwh": round(per_unit_kwh, 2),
-               "breakdown": [
-                   {"stage": "原材料生产", "co2_kg": round(per_co2 * 0.45, 2), "ratio": 45},
-                   {"stage": "加工制造", "co2_kg": round(per_co2 * 0.35, 2), "ratio": 35},
-                   {"stage": "组装测试", "co2_kg": round(per_co2 * 0.15, 2), "ratio": 15},
-                   {"stage": "包装物流", "co2_kg": round(per_co2 * 0.05, 2), "ratio": 5},
-               ]})
+               "breakdown": breakdown, "breakdown_is_estimate": True,
+               "note": "单位产品碳足迹基于真实产量与能耗计算；阶段拆分比例为示意估算，需产品级阶段活动数据支撑"})
 
 
 @router.get("/api/carbon/supply")

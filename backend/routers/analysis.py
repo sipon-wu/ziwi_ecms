@@ -114,38 +114,35 @@ def energy_balance(date: str = Query(default=D1)):
 @router.get("/api/analysis/energy_flow")
 def energy_flow(start_date: str = Query(default=D1), end_date: str = Query(default=D1)):
     conn = get_db(); c = conn.cursor()
-    total_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                          (f"{start_date} 00:00:00", f"{end_date} 23:55:00")).fetchone()[0] or 0
+    # 无数据日回退到最新一天（与 balance 一致的兜底，避免空页）
+    cnt = c.execute("SELECT COUNT(*) FROM device_energy WHERE timestamp>=? AND timestamp<=?",
+                    (f"{start_date} 00:00:00", f"{end_date} 23:55:00")).fetchone()[0]
+    if cnt == 0:
+        max_ts = c.execute("SELECT MAX(timestamp) FROM device_energy").fetchone()[0] or ''
+        if max_ts:
+            start_date = max_ts[:10]; end_date = max_ts[:10]
+    # 真实分项：按部门工作中心聚合 device_energy（替代原先硬编码比例虚构的分项）
+    rows = c.execute("""SELECT COALESCE(wc.name, '未分配') as g, SUM(de.energy_kwh) as k
+        FROM device_energy de
+        LEFT JOIN devices d ON d.id = de.device_id
+        LEFT JOIN work_centers wc ON wc.id = d.work_center_id
+        WHERE de.timestamp>=? AND de.timestamp<=?
+        GROUP BY wc.id ORDER BY k DESC""",
+                     (f"{start_date} 00:00:00", f"{end_date} 23:55:00")).fetchall()
+    total = sum(r['k'] for r in rows) or 0
     conn.close()
-    if total_kwh == 0: total_kwh = 23400
-    total = round(total_kwh, 2)
-    compressor = round(total * 0.28, 2)
-    machining = round(total * 0.55, 2)
-    testbench = round(total * 0.08, 2)
-    aux_light = round(total * 0.09, 2)
-    comp_eff = round(compressor * 0.80, 2); comp_loss = round(compressor * 0.20, 2)
-    mach_eff = round(machining * 0.70, 2); mach_loss = round(machining * 0.30, 2)
-    test_eff = round(testbench * 0.90, 2); test_loss = round(testbench * 0.10, 2)
-    aux_eff = round(aux_light * 0.80, 2); aux_loss = round(aux_light * 0.20, 2)
-    gas_val = round(total * 0.06, 2); gas_eff = round(gas_val * 0.85, 2); gas_loss = round(gas_val * 0.15, 2)
-    nodes = [
-        {"name":"购入电力","itemStyle":{"color":"#5470c6"}},{"name":"购入天然气","itemStyle":{"color":"#91cc75"}},
-        {"name":"空压机组","itemStyle":{"color":"#fac858"}},{"name":"机加工设备","itemStyle":{"color":"#ee6666"}},
-        {"name":"测试台","itemStyle":{"color":"#73c0de"}},{"name":"辅助及照明","itemStyle":{"color":"#3ba272"}},
-        {"name":"有效压缩空气","itemStyle":{"color":"#fc8452"}},{"name":"有效加工动能","itemStyle":{"color":"#9a60b4"}},
-        {"name":"有效测试输出","itemStyle":{"color":"#ea7ccc"}},{"name":"有效照明","itemStyle":{"color":"#48b8d0"}},
-        {"name":"散热/摩擦损失","itemStyle":{"color":"#c0c0c0"}},
-    ]
-    links = [
-        {"source":"购入电力","target":"空压机组","value":compressor},{"source":"购入电力","target":"机加工设备","value":machining},
-        {"source":"购入电力","target":"测试台","value":testbench},{"source":"购入电力","target":"辅助及照明","value":aux_light},
-        {"source":"购入天然气","target":"辅助及照明","value":gas_val},
-        {"source":"空压机组","target":"有效压缩空气","value":comp_eff},{"source":"空压机组","target":"散热/摩擦损失","value":comp_loss},
-        {"source":"机加工设备","target":"有效加工动能","value":mach_eff},{"source":"机加工设备","target":"散热/摩擦损失","value":mach_loss},
-        {"source":"测试台","target":"有效测试输出","value":test_eff},{"source":"测试台","target":"散热/摩擦损失","value":test_loss},
-        {"source":"辅助及照明","target":"有效照明","value":aux_eff},{"source":"辅助及照明","target":"散热/摩擦损失","value":aux_loss+gas_loss},
-    ]
-    return ok({"period":f"{start_date} ~ {end_date}","total_kwh":total,"nodes":nodes,"links":links})
+    nodes = [{"name": "购入电力", "itemStyle": {"color": "#5470c6"}}]
+    palette = ["#fac858", "#ee6666", "#73c0de", "#3ba272", "#9a60b4", "#ea7ccc",
+               "#48b8d0", "#fc8452", "#c0c0c0", "#91cc75", "#5470c6", "#d87a80",
+               "#f6c1b0", "#bda29a"]
+    links = []
+    for i, r in enumerate(rows):
+        nm = r['g']
+        nodes.append({"name": nm, "itemStyle": {"color": palette[i % len(palette)]}})
+        links.append({"source": "购入电力", "target": nm, "value": round(r['k'], 2)})
+    return ok({"period": f"{start_date} ~ {end_date}", "total_kwh": round(total, 2),
+               "nodes": nodes, "links": links,
+               "note": "按部门工作中心聚合的真实能耗分项；设备级工艺细分(空压/机加工/测试台)数据待 DNA 补充"})
 
 
 @router.get("/api/analysis/monthly_production")
