@@ -1,6 +1,7 @@
 """知微能碳 — 数据字典 API"""
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Depends
 from db import get_db, ok, err
+from auth import require_perm_user
 
 router = APIRouter(prefix="/api/dict", tags=["数据字典"])
 
@@ -34,7 +35,7 @@ def get_dict_items(dict_code: str = Query(...)):
 
 
 @router.post("/types")
-async def create_dict_type(body: dict):
+async def create_dict_type(body: dict, _: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     # 自动建表
     c.execute("CREATE TABLE IF NOT EXISTS data_dict_types (id INTEGER PRIMARY KEY AUTOINCREMENT, dict_code VARCHAR(50) UNIQUE, dict_name VARCHAR(100), description TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
@@ -46,7 +47,7 @@ async def create_dict_type(body: dict):
 
 
 @router.post("/items")
-async def create_dict_item(body: dict):
+async def create_dict_item(body: dict, _: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     c.execute("INSERT INTO data_dict_items (dict_type_id, item_key, item_value, sort_order) VALUES (?,?,?,?)",
               (body['dict_type_id'], body['item_key'], body['item_value'], body.get('sort_order', 0)))
@@ -55,7 +56,7 @@ async def create_dict_item(body: dict):
 
 
 @router.delete("/items/{item_id}")
-def delete_dict_item(item_id: int):
+def delete_dict_item(item_id: int, _: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     c.execute("DELETE FROM data_dict_items WHERE id=?", (item_id,))
     conn.commit(); conn.close()

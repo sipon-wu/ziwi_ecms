@@ -1,7 +1,8 @@
 """知微能碳 — 数据导入 API"""
-from fastapi import APIRouter, UploadFile, File
+from fastapi import APIRouter, UploadFile, File, Depends
 from fastapi.responses import FileResponse
 from db import ok, err
+from auth import require_perm_user
 from data_import import import_excel, generate_template_excel, list_importable_tables, TEMPLATES
 import tempfile, os
 
@@ -14,7 +15,7 @@ def import_tables_list():
 
 
 @router.post("/{table_name}")
-async def import_table(table_name: str, file: UploadFile = File(...)):
+async def import_table(table_name: str, file: UploadFile = File(...), _: dict = Depends(require_perm_user("edit_config"))):
     if not file.filename.endswith((".xlsx", ".xls")):
         return err("仅支持 .xlsx 格式")
     suffix = ".xlsx" if file.filename.endswith(".xlsx") else ".xls"

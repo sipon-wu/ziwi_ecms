@@ -38,25 +38,38 @@ async def log_requests(request: Request, call_next):
 
 
 # ========== RBAC 只读角色拦截中间件 ==========
-# 仅对写方法生效；从 cookie 或 Authorization 头读取 JWT，判断角色是否在只读集合。
-# 无 token / token 非法 时直接放行（保持原有"未鉴权"行为，不误伤匿名读）。
+# 对写方法（POST/PUT/PATCH/DELETE）强制鉴权：
+#   - 无 token                 → 401（关闭匿名写，修复越权风险 P0-1）
+#   - token 非法/过期          → 401
+#   - 角色在只读集合(guest)    → 403
+# 白名单 RBAC_EXEMPT_PATHS（登录/登出/获取自身）放行；GET/HEAD 等读方法保持匿名可读。
 @app.middleware("http")
 async def rbac_readonly_guard(request: Request, call_next):
-    if ENABLE_RBAC and request.method in RBAC_WRITE_METHODS and request.url.path not in RBAC_EXEMPT_PATHS:
+    if ENABLE_RBAC and request.method in RBAC_WRITE_METHODS:
+        path = request.url.path
+        if path in RBAC_EXEMPT_PATHS:
+            return await call_next(request)
         token = request.cookies.get("token") or ""
         auth_header = request.headers.get("Authorization", "")
         if not token and auth_header.startswith("Bearer "):
             token = auth_header[7:]
-        if token:
-            try:
-                payload = decode_token(token)
-                if payload.get("role") in READONLY_ROLES:
-                    return JSONResponse(
-                        status_code=403,
-                        content={"code": 403, "message": "当前账号为只读权限，无写入操作权限"},
-                    )
-            except Exception:  # 非法/过期 token：放行，交由后续逻辑处理
-                pass
+        if not token:
+            return JSONResponse(
+                status_code=401,
+                content={"code": 401, "message": "未登录，无法执行写操作"},
+            )
+        try:
+            payload = decode_token(token)
+        except Exception:
+            return JSONResponse(
+                status_code=401,
+                content={"code": 401, "message": "登录已过期或身份无效"},
+            )
+        if payload.get("role") in READONLY_ROLES:
+            return JSONResponse(
+                status_code=403,
+                content={"code": 403, "message": "当前账号为只读权限，无写入操作权限"},
+            )
     return await call_next(request)
 
 

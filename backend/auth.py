@@ -69,3 +69,24 @@ def require_perm(perm: str):
             raise HTTPException(status_code=403, detail=f"当前账号无[{perm}]权限")
         return role
     return checker
+
+
+def require_perm_user(perm: str | None = None):
+    """依赖工厂：校验登录（及可选权限），返回完整 token payload（含 username/role/real_name）。
+
+    用于需要把"操作人"按服务端身份写入审计字段（如 handled_by/audited_by）的写接口，
+    避免前端伪造操作人（修复 P0-3）。
+    """
+    def checker(request: Request) -> dict:
+        token = request.cookies.get("token") or ""
+        auth_header = request.headers.get("Authorization", "")
+        if not token and auth_header.startswith("Bearer "):
+            token = auth_header[7:]
+        if not token:
+            raise HTTPException(status_code=401, detail="未登录或登录已过期")
+        payload = decode_token(token)  # 无效/过期 → 401
+        role = payload.get("role")
+        if perm is not None and perm not in ROLE_PERMISSIONS.get(role, set()):
+            raise HTTPException(status_code=403, detail=f"当前账号无[{perm}]权限")
+        return payload
+    return checker

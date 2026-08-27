@@ -2,7 +2,7 @@
 import json
 from fastapi import APIRouter, Query, Depends
 from db import get_db, ok
-from auth import require_perm
+from auth import require_perm, require_perm_user
 from datetime import datetime, timedelta
 
 NOW = lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -224,15 +224,16 @@ def carbon_audit_support(year: int = 2026, _: str = Depends(require_perm("audit"
 
 
 @router.post("/api/carbon/audit")
-async def carbon_audit_submit(payload: dict, _: str = Depends(require_perm("audit"))):
+async def carbon_audit_submit(payload: dict, user: dict = Depends(require_perm_user("audit"))):
     year = int(payload.get("year", 2026))
     stage = payload.get("stage")
     status = payload.get("status")
     opinion = (payload.get("opinion") or "").strip()
     items = payload.get("items")
-    by = payload.get("audited_by")
     submit_org = (payload.get("submit_org") or "").strip()
     submit_date = (payload.get("submit_date") or "").strip()
+    # 操作人/审核人按服务端 token 身份写入，不信任前端传入（修复 P0-3 审计留痕伪造）
+    by = user.get("real_name") or user.get("username")
     ensure_audit_table()
     conn = get_db(); c = conn.cursor()
     row = c.execute("SELECT stages, items FROM carbon_audit WHERE year=?", (year,)).fetchone()
@@ -250,6 +251,13 @@ async def carbon_audit_submit(payload: dict, _: str = Depends(require_perm("audi
     if stage in stages:
         if status not in AUDIT_STATUS_TEXT:
             return ok({"error": "invalid status"}, code=400)
+        # 阶段顺序校验：非首阶段置为「已通过」时，其前置阶段必须已完成，
+        # 禁止跳阶、禁止单个角色一次性把四阶段全打成通过（修复 P1-4）。
+        idx = STAGE_KEYS.index(stage)
+        if status == "completed" and idx > 0:
+            prev = STAGE_KEYS[idx - 1]
+            if stages[prev].get("status") != "completed":
+                return ok({"error": f"请先完成上一阶段【{STAGE_LABELS[prev]}】再提交本阶段"}, code=400)
         stages[stage] = {
             "status": status,
             "opinion": opinion,

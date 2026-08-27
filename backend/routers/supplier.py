@@ -1,7 +1,7 @@
 """知微能碳 — 供应商管理 API"""
-from fastapi import APIRouter, Query, UploadFile, File
+from fastapi import APIRouter, Query, UploadFile, File, Depends
 from db import get_db, ok, err
-from auth import hash_password
+from auth import hash_password, require_perm_user
 from data_import import import_excel, generate_template_excel
 import tempfile, os, json
 
@@ -39,7 +39,7 @@ def list_suppliers(page: int = 1, page_size: int = 20):
 
 
 @router.post("")
-async def create_supplier(body: dict):
+async def create_supplier(body: dict, _: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     _ensure_tables(c, conn)
     c.execute("INSERT INTO suppliers (supplier_code, supplier_name, contact_person, contact_email, contact_phone) VALUES (?,?,?,?,?)",
@@ -57,7 +57,7 @@ async def create_supplier(body: dict):
 
 
 @router.delete("/{supplier_id}")
-def delete_supplier(supplier_id: int):
+def delete_supplier(supplier_id: int, _: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     c.execute("DELETE FROM suppliers WHERE id=?", (supplier_id,))
     c.execute("DELETE FROM supplier_users WHERE supplier_id=?", (supplier_id,))
@@ -67,7 +67,7 @@ def delete_supplier(supplier_id: int):
 
 
 @router.post("/{supplier_id}/reset_password")
-def reset_supplier_password(supplier_id: int):
+def reset_supplier_password(supplier_id: int, _: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     pwd = _gen_password()
     c.execute("UPDATE supplier_users SET password_hash=? WHERE supplier_id=?", (hash_password(pwd), supplier_id))
@@ -98,7 +98,7 @@ def get_supplier_data(supplier_id: int):
 
 
 @router.post("/import")
-async def import_suppliers(file: UploadFile = File(...)):
+async def import_suppliers(file: UploadFile = File(...), _: dict = Depends(require_perm_user("edit_config"))):
     if not file.filename.endswith((".xlsx", ".xls")):
         return err("仅支持 .xlsx 格式")
     suffix = ".xlsx" if file.filename.endswith(".xlsx") else ".xls"

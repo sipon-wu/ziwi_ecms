@@ -1,6 +1,7 @@
 """知微能碳 — 数据源管理 API"""
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Depends
 from db import get_db, ok, err
+from auth import require_perm_user
 from datetime import datetime
 
 router = APIRouter(prefix="/api/datasource", tags=["数据源管理"])
@@ -19,7 +20,7 @@ def list_datasources():
 
 
 @router.post("/create")
-async def create_datasource(body: dict):
+async def create_datasource(body: dict, _: dict = Depends(require_perm_user("edit_config"))):
     """新增数据源"""
     conn = get_db(); c = conn.cursor()
     c.execute("CREATE TABLE IF NOT EXISTS data_sources (id INTEGER PRIMARY KEY AUTOINCREMENT, source_name VARCHAR(100), source_type VARCHAR(50), config TEXT, status VARCHAR(20) DEFAULT 'active', last_data_at TIMESTAMP, remark TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
@@ -32,7 +33,7 @@ async def create_datasource(body: dict):
 
 
 @router.delete("/{source_id}")
-def delete_datasource(source_id: int):
+def delete_datasource(source_id: int, _: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     c.execute("DELETE FROM data_sources WHERE id=?", (source_id,))
     conn.commit(); conn.close()

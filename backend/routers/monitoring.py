@@ -1,7 +1,8 @@
 """知微能碳 — 数据监控 API"""
 from datetime import datetime
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Depends
 from db import get_db, ok
+from auth import require_perm_user
 
 router = APIRouter(tags=["数据监控"])
 
@@ -73,7 +74,7 @@ def get_alarm_rules():
 
 
 @router.post("/api/monitoring/alarm_rules")
-async def add_alarm_rule(body: dict):
+async def add_alarm_rule(body: dict, _: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     c.execute("INSERT INTO alarm_rules (device_group,metric,threshold,operator,level,message,enabled) VALUES (?,?,?,?,?,?,1)",
               (body['device_group'], body['metric'], body['threshold'],
@@ -85,13 +86,11 @@ async def add_alarm_rule(body: dict):
 
 
 @router.post("/api/monitoring/alarms/{alarm_id}/handle")
-async def handle_alarm(alarm_id: int, body: dict):
+async def handle_alarm(alarm_id: int, body: dict, user: dict = Depends(require_perm_user(None))):
     """人工处理报警：记录处理状态与处理意见（正确数据流闭环）
 
-    body: {status: 'pending'|'resolved', handle_result: str, handled_by: str}
-      - pending：标记待确认（处理中）
-      - resolved：标记已处理（自动写入 resolved_at）
-    处理人/处理时间由服务端按当前操作人记录。
+    body: {status: 'pending'|'resolved', handle_result: str}
+    处理人/处理时间由服务端按当前登录 token 身份写入（修复 P0-3，不信任前端传入）。
     """
     conn = get_db(); c = conn.cursor()
     if not c.execute("SELECT id FROM alarms WHERE id=?", (alarm_id,)).fetchone():
@@ -101,7 +100,7 @@ async def handle_alarm(alarm_id: int, body: dict):
     if status not in ("pending", "resolved", "active"):
         status = "resolved"
     handle_result = (body.get("handle_result") or "").strip()
-    handled_by = (body.get("handled_by") or "").strip()
+    handled_by = user.get("real_name") or user.get("username")
     handled_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     resolved_at = handled_at if status == "resolved" else None
     c.execute(
@@ -109,5 +108,5 @@ async def handle_alarm(alarm_id: int, body: dict):
         (status, handle_result, handled_by, handled_at, resolved_at, alarm_id),
     )
     conn.commit(); conn.close()
-    return ok({"id": alarm_id, "status": status, "handled_at": handled_at,
+    return ok({"id": alarm_id, "status": status, "handled_by": handled_by, "handled_at": handled_at,
                "message": "处理已保存"})

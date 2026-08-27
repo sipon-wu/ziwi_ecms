@@ -1,7 +1,8 @@
 """知微能碳 — 设备管理体系 API（工作中心 + 独立设备ID + 标签）"""
 import datetime
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Depends
 from db import get_db, ok
+from auth import require_perm_user
 
 router = APIRouter(prefix="/api/device", tags=["设备管理"])
 
@@ -100,7 +101,7 @@ def _get_child_wc_ids(c, parent_id):
 
 
 @router.put("/{device_id}")
-async def update_device(device_id: int, request: Request):
+async def update_device(device_id: int, request: Request, _: dict = Depends(require_perm_user("edit_config"))):
     """更新设备档案属性（计量层级/工艺分类/输入能源/输出影响因子/重点级别/系统等）"""
     try:
         payload = await request.json()

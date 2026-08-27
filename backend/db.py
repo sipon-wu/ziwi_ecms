@@ -13,8 +13,8 @@ def get_db():
     return conn
 
 
-def ok(data=None, msg="success"):
-    return {"code": 0, "message": msg, "data": data}
+def ok(data=None, msg="success", code=0):
+    return {"code": code, "message": msg, "data": data}
 
 
 def err(msg="error"):
