@@ -60,10 +60,21 @@ def analysis_benchmark(device_group: str = Query(default=None), date: str = Quer
 @router.get("/api/analysis/balance")
 def energy_balance(date: str = Query(default=D1)):
     conn = get_db(); c = conn.cursor()
-    rows = c.execute("""SELECT de.device_name as group_name, SUM(de.energy_kwh) as t
+    # 所选日期无能耗数据时，回退到数据库中最新的一天（前端按浏览器时钟取“今天”，
+    # 若数据尚未续写到当天则图表会空白，这里兜底避免空页）
+    cnt = c.execute("SELECT COUNT(*) FROM device_energy WHERE timestamp>=? AND timestamp<=?",
+                   (f"{date} 00:00:00", f"{date} 23:55:00")).fetchone()[0]
+    if cnt == 0:
+        max_ts = c.execute("SELECT MAX(timestamp) FROM device_energy").fetchone()[0] or ''
+        if max_ts:
+            date = max_ts[:10]
+    # 按「部门 / 工作中心」聚合：device_energy.device_id -> devices.work_center_id -> work_centers
+    rows = c.execute("""SELECT COALESCE(wc.name, '未分配') as group_name, SUM(de.energy_kwh) as t
         FROM device_energy de
+        LEFT JOIN devices d ON d.id = de.device_id
+        LEFT JOIN work_centers wc ON wc.id = d.work_center_id
         WHERE de.timestamp>=? AND de.timestamp<=?
-        GROUP BY de.device_name ORDER BY t DESC""",
+        GROUP BY wc.id ORDER BY t DESC""",
                      (f"{date} 00:00:00", f"{date} 23:55:00")).fetchall()
     total = sum(r['t'] for r in rows) if rows else 0
     conn.close()
