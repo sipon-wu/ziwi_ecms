@@ -70,18 +70,31 @@
     <div class="section" v-if="activeTab === 'rules' && !loading">
       <div class="section-header">
         <h3>报警规则</h3>
-        <button class="btn btn-primary" @click="showAddRule = true">添加规则</button>
+        <div class="header-btns">
+          <button class="btn btn-outline" @click="runRules" :disabled="running">
+            {{ running ? '检测中...' : '立即执行检测' }}
+          </button>
+          <button class="btn btn-primary" @click="openAddRule">添加规则</button>
+        </div>
+      </div>
+      <div v-if="evalMsg" class="eval-box" :class="{ warn: evalUnmatched.length }">
+        {{ evalMsg }}
+        <div v-if="evalUnmatched.length" class="eval-warn">
+          失效规则（目标在能耗数据中不存在，永不会触发）：
+          <span v-for="u in evalUnmatched" :key="u.id">#{{ u.id }} {{ u.target }}（{{ u.reason }}）&nbsp;</span>
+        </div>
       </div>
       <table v-if="rules.length">
         <thead>
           <tr>
             <th>规则名称</th>
-            <th>设备/仪表</th>
+            <th>监测目标（部门/设备）</th>
             <th>指标</th>
             <th>条件</th>
             <th>阈值</th>
             <th>等级</th>
             <th>状态</th>
+            <th>操作</th>
           </tr>
         </thead>
         <tbody>
@@ -89,11 +102,11 @@
             <td>{{ r.message }}</td>
             <td>{{ r.device_group }}</td>
             <td>{{ r.metric }}</td>
-            <td>{{ r.operator === 'gt' ? '大于' : r.operator === 'lt' ? '小于' : r.operator }}</td>
+            <td>{{ opLabel(r.operator) }}</td>
             <td>{{ r.threshold }}</td>
             <td>
               <span class="level-badge" :class="r.level === 'error' ? 'level-danger' : 'level-warning'">
-                {{ r.level === 'error' ? '严重' : '警告' }}
+                {{ r.level === 'error' ? '严重' : r.level === 'info' ? '提示' : '警告' }}
               </span>
             </td>
             <td>
@@ -101,6 +114,7 @@
                 {{ r.enabled ? '启用' : '停用' }}
               </span>
             </td>
+            <td><button class="btn btn-sm btn-danger" @click="deleteRule(r)">删除</button></td>
           </tr>
         </tbody>
       </table>
@@ -113,25 +127,34 @@
         <h3>添加报警规则</h3>
         <form @submit.prevent="submitRule">
           <div class="form-group">
-            <label>规则名称</label>
-            <input v-model="newRule.name" type="text" required />
+            <label>规则名称（将作为报警信息）</label>
+            <input v-model="newRule.message" type="text" required placeholder="如：功率接近满载" />
           </div>
           <div class="form-group">
-            <label>设备/仪表</label>
-            <input v-model="newRule.device_name" type="text" required />
+            <label>监测目标</label>
+            <select v-model="newRule.device_group" required>
+              <option value="">-- 请选择 --</option>
+              <optgroup label="按部门（部门内所有设备合计）">
+                <option v-for="d in ruleOptions.departments" :key="'dept-' + d" :value="d">{{ d }}</option>
+              </optgroup>
+              <optgroup label="按设备（逐台判断）">
+                <option v-for="d in ruleOptions.devices" :key="'dev-' + d" :value="d">{{ d }}</option>
+              </optgroup>
+            </select>
+            <p class="form-hint">仅列出能耗数据中真实存在的目标，保证规则能被触发</p>
           </div>
           <div class="form-group">
             <label>指标</label>
-            <input v-model="newRule.metric" type="text" required />
+            <select v-model="newRule.metric" required>
+              <option v-for="m in ruleOptions.metrics" :key="m" :value="m">{{ m }}</option>
+            </select>
           </div>
           <div class="form-group">
             <label>条件</label>
-            <select v-model="newRule.condition">
-              <option value=">">大于</option>
-              <option value="<">小于</option>
-              <option value=">=">大于等于</option>
-              <option value="<=">小于等于</option>
-              <option value="==">等于</option>
+            <select v-model="newRule.operator">
+              <option v-for="o in ruleOptions.operators" :key="o.value" :value="o.value">
+                {{ opLabel(o.value) }}（{{ o.label }}）
+              </option>
             </select>
           </div>
           <div class="form-group">
@@ -142,12 +165,16 @@
             <label>报警等级</label>
             <select v-model="newRule.level">
               <option value="warning">警告</option>
-              <option value="danger">严重</option>
+              <option value="error">严重</option>
+              <option value="info">提示</option>
             </select>
           </div>
+          <p v-if="ruleErr" class="form-err">{{ ruleErr }}</p>
           <div class="modal-btns">
             <button type="button" class="btn btn-cancel" @click="showAddRule = false">取消</button>
-            <button type="submit" class="btn btn-primary">确认添加</button>
+            <button type="submit" class="btn btn-primary" :disabled="submitting">
+              {{ submitting ? '提交中...' : '确认添加' }}
+            </button>
           </div>
         </form>
       </div>
@@ -198,14 +225,25 @@ const rules = ref([])
 const showAddRule = ref(false)
 const deviceOptions = ref([])
 const filterDevice = ref('')
+const submitting = ref(false)
+const running = ref(false)
+const ruleErr = ref('')
+const evalMsg = ref('')
+const evalUnmatched = ref([])
+const OP_LABEL = { gt: '大于', lt: '小于', gte: '大于等于', lte: '小于等于', eq: '等于' }
+const ruleOptions = ref({ departments: [], devices: [], metrics: ['功率', '电流', '电压', '功率因数'], operators: [] })
 const newRule = ref({
-  name: '',
-  device_name: '',
-  metric: '',
-  condition: '>',
+  message: '',
+  device_group: '',
+  metric: '功率',
+  operator: 'gt',
   threshold: 0,
   level: 'warning'
 })
+
+function opLabel(v) {
+  return OP_LABEL[v] || v
+}
 
 const currentUser = ref('操作员')
 try {
@@ -263,10 +301,77 @@ async function switchTab(tab) {
   }
 }
 
-function submitRule() {
-  rules.value.unshift({ ...newRule.value, id: Date.now(), status: true })
-  showAddRule.value = false
-  newRule.value = { name: '', device_name: '', metric: '', condition: '>', threshold: 0, level: 'warning' }
+async function openAddRule() {
+  ruleErr.value = ''
+  await loadRuleOptions()
+  showAddRule.value = true
+}
+
+async function loadRuleOptions() {
+  try {
+    const r = await store.fetchJSONRaw('/api/monitoring/alarm_rules/options')
+    if (r) ruleOptions.value = r
+  } catch (e) { /* ignore */ }
+}
+
+// 真实落库（原实现只往本地数组 unshift，刷新即丢失）
+async function submitRule() {
+  ruleErr.value = ''
+  submitting.value = true
+  try {
+    const resp = await store.postJSONRaw('/api/monitoring/alarm_rules', {
+      device_group: newRule.value.device_group,
+      metric: newRule.value.metric,
+      operator: newRule.value.operator,
+      threshold: newRule.value.threshold,
+      level: newRule.value.level,
+      message: newRule.value.message
+    })
+    if (resp && resp.code === 0) {
+      showAddRule.value = false
+      newRule.value = { message: '', device_group: '', metric: '功率', operator: 'gt', threshold: 0, level: 'warning' }
+      await switchTab('rules')
+    } else {
+      ruleErr.value = resp?.message || resp?.detail || '添加失败'
+    }
+  } catch (e) {
+    ruleErr.value = '添加失败：' + e.message
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function deleteRule(r) {
+  if (!confirm(`确认删除规则「${r.message}」？`)) return
+  const resp = await store.requestRaw(`/api/monitoring/alarm_rules/${r.id}`, 'DELETE')
+  if (resp && resp.code === 0) {
+    await switchTab('rules')
+  } else {
+    alert(resp?.message || resp?.detail || '删除失败')
+  }
+}
+
+// 手动触发规则引擎，把规则真正转化为报警（闭环验证入口）
+async function runRules() {
+  running.value = true
+  evalMsg.value = ''
+  evalUnmatched.value = []
+  try {
+    const resp = await store.postJSONRaw('/api/monitoring/alarm_rules/evaluate', {})
+    if (resp && resp.code === 0) {
+      const d = resp.data || {}
+      evalUnmatched.value = d.unmatched_rules || []
+      evalMsg.value = `检测数据时点 ${d.timestamp || '-'}：评估 ${d.evaluated} 条规则，`
+        + `命中对象 ${d.matched} 个，新增报警 ${d.created} 条`
+        + (d.created === 0 ? '（未越限或同类报警已存在）' : '')
+    } else {
+      evalMsg.value = resp?.message || resp?.detail || '检测失败'
+    }
+  } catch (e) {
+    evalMsg.value = '检测失败：' + e.message
+  } finally {
+    running.value = false
+  }
 }
 
 async function loadDeviceOptions() {
@@ -307,6 +412,15 @@ td { color:#333 }
 .status-pending { background:#fff7e6; color:#f39c12 }
 
 .btn-sm { padding:5px 12px; font-size:12px }
+.btn-danger { background:#fff1f0; color:#e74c3c; border:1px solid #ffccc7 }
+.btn-outline { background:#fff; color:#0d7377; border:1px solid #0d7377 }
+.btn:disabled { opacity:0.5; cursor:not-allowed }
+.header-btns { display:flex; gap:10px }
+.eval-box { background:#f0faf7; border:1px solid #b7e4d8; color:#0d7377; border-radius:8px; padding:10px 14px; font-size:12px; margin-bottom:12px }
+.eval-box.warn { background:#fffbe6; border-color:#ffe58f; color:#ad6800 }
+.eval-warn { margin-top:6px; font-size:11px; line-height:1.7 }
+.form-hint { font-size:11px; color:#999; margin:4px 0 0 }
+.form-err { font-size:12px; color:#e74c3c; margin:8px 0 0 }
 .readonly-box { padding:8px 12px; background:#f7f8fa; border:1px solid #e8eaed; border-radius:6px; font-size:13px; color:#333 }
 .handle-cell { max-width:260px; white-space:pre-wrap; word-break:break-word; color:#555 }
 

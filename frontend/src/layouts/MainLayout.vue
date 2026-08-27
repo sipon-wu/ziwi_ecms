@@ -42,7 +42,7 @@
             <span class="top-icon" title="搜索">
               <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="10" cy="10" r="7" fill="none" stroke="#666" stroke-width="1.8"/><line x1="15" y1="15" x2="21" y2="21" stroke="#666" stroke-width="1.8"/></svg>
             </span>
-            <span class="top-icon msg" title="消息">
+            <span class="top-icon msg" title="未处理报警" @click="goAlarms">
               <svg viewBox="0 0 24 24" width="17" height="17"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" fill="none" stroke="#666" stroke-width="1.8"/></svg>
               <span class="msg-badge" v-if="msgCount > 0">{{ msgCount > 99 ? '99+' : msgCount }}</span>
             </span>
@@ -84,11 +84,24 @@ import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { hasPerm } from '../auth-permissions'
 import { useBrandStore } from '../store/brand'
+import { useEnergyStore } from '../store/energy'
 const brand = useBrandStore()
+const store = useEnergyStore()
 
 const route = useRoute()
 const router = useRouter()
 const currentUser = ref('管理员')
+
+// 顶部消息数 = 未处理（active）报警数
+const msgCount = ref(0)
+let msgTimer = null
+async function refreshMsgCount() {
+  try {
+    const d = await store.fetchJSONRaw('/api/monitoring/alarms?status=active&page_size=1')
+    msgCount.value = d?.total || 0
+  } catch { /* 静默，避免影响主界面 */ }
+}
+function goAlarms() { router.push('/monitoring/alarms') }
 
 onMounted(() => {
   try {
@@ -104,7 +117,6 @@ function logout() {
 }
 const sidebarCollapsed = ref(false)
 const now = ref('')
-const msgCount = ref(8)
 let timer = null
 
 // 页面标签
@@ -309,8 +321,15 @@ const breadcrumbs = computed(() => {
   return result
 })
 
-onMounted(() => { tick(); timer = setInterval(tick, 1000) })
-onUnmounted(() => { if (timer) clearInterval(timer) })
+onMounted(() => {
+  tick(); timer = setInterval(tick, 1000)
+  refreshMsgCount()
+  msgTimer = setInterval(refreshMsgCount, 60000)
+})
+onUnmounted(() => {
+  if (timer) clearInterval(timer)
+  if (msgTimer) clearInterval(msgTimer)
+})
 function tick() { now.value = new Date().toLocaleString('zh-CN', { hour12: false }) }
 </script>
 

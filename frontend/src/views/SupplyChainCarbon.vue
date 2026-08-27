@@ -35,14 +35,14 @@
                 <div class="score-bar-wrap">
                   <div class="score-bar" :style="{ width: scorePct(s) + '%' }" :class="scoreBarClass(s)"></div>
                 </div>
-                <span class="score-val">{{ s.score || s.carbon_score || 0 }}</span>
+                <span class="score-val">{{ scoreOf(s) }}</span>
               </td>
               <td>
-                <span :class="gradeBadgeClass(s.grade || s.level)">
-                  {{ s.grade || s.level || '-' }}
+                <span :class="gradeBadgeClass(gradeOf(s))">
+                  {{ gradeOf(s) || '未评级' }}
                 </span>
               </td>
-              <td>{{ (s.annual_emission || s.carbon_annual || 0).toLocaleString() }}</td>
+              <td>{{ annualOf(s).toLocaleString() }}</td>
               <td class="eval-cell">{{ evaluationText(s) }}</td>
             </tr>
           </tbody>
@@ -73,22 +73,36 @@ async function load() {
   }
 }
 
+// 后端字段为 grade/carbon_level 与 annual_emission/annual_co2_ton，统一在此兜底取值，
+// 避免字段名不一致导致等级显示「-」、年碳排放显示 0
+function gradeOf(s) {
+  return s.grade || s.carbon_level || s.level || ''
+}
+
+function annualOf(s) {
+  return s.annual_emission ?? s.annual_co2_ton ?? s.carbon_annual ?? 0
+}
+
+function scoreOf(s) {
+  return s.score ?? s.carbon_score ?? 0
+}
+
 function gradeCount(grade) {
-  return suppliers.value.filter(s => (s.grade || s.level) === grade).length
+  return suppliers.value.filter(s => gradeOf(s) === grade).length
 }
 
 function avgCarbon() {
   if (!suppliers.value.length) return 0
-  const sum = suppliers.value.reduce((t, s) => t + (s.annual_emission || s.carbon_annual || 0), 0)
+  const sum = suppliers.value.reduce((t, s) => t + annualOf(s), 0)
   return Math.round(sum / suppliers.value.length).toLocaleString()
 }
 
 function scorePct(s) {
-  return Math.min((s.score || s.carbon_score || 0), 100)
+  return Math.min(scoreOf(s), 100)
 }
 
 function scoreBarClass(s) {
-  const score = s.score || s.carbon_score || 0
+  const score = scoreOf(s)
   if (score >= 80) return 'bar-high'
   if (score >= 60) return 'bar-mid'
   return 'bar-low'
@@ -103,11 +117,12 @@ function gradeBadgeClass(grade) {
 }
 
 function evaluationText(s) {
-  const grade = (s.grade || s.level || '').toString().toUpperCase()
+  const grade = gradeOf(s).toString().toUpperCase()
   if (grade === 'A') return '碳管理优秀'
   if (grade === 'B') return '碳管理良好'
   if (grade === 'C') return '需改进'
-  return '-'
+  if (grade === 'D') return '碳管理较差'
+  return '尚未评级（供应商未提交月度数据）'
 }
 
 onMounted(() => { load() })

@@ -570,8 +570,47 @@ def import_data_sources(records):
     return count
 
 
+def ensure_import_logs_table():
+    conn = db(); c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS import_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name VARCHAR(50), file_name VARCHAR(200), records_imported INTEGER DEFAULT 0,
+        status VARCHAR(20), error_message TEXT, imported_by VARCHAR(50),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    conn.commit(); conn.close()
+
+
+def log_import(table_name, file_name, records_imported, status,
+               error_message="", imported_by="管理员"):
+    """记录一次导入操作（成功/失败都留痕），供数据导入页与审计查询。"""
+    try:
+        ensure_import_logs_table()
+        conn = db(); c = conn.cursor()
+        c.execute("""INSERT INTO import_logs (table_name, file_name, records_imported, status,
+                     error_message, imported_by, created_at) VALUES (?,?,?,?,?,?,?)""",
+                  (table_name, file_name, int(records_imported or 0), status,
+                   str(error_message or "")[:500], imported_by,
+                   datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit(); conn.close()
+    except Exception as e:
+        print(f"[log_import] 写导入日志失败: {e}")
+
+
+def list_import_logs(limit=20):
+    try:
+        ensure_import_logs_table()
+        conn = db(); c = conn.cursor()
+        rows = c.execute("""SELECT * FROM import_logs ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+    except Exception as e:
+        print(f"[list_import_logs] 读取导入日志失败: {e}")
+        return []
+
+
 def import_import_logs(records):
     """导入记录 — 写入DB"""
+    ensure_import_logs_table()
     conn = db(); c = conn.cursor()
     count = 0
     for r in records:
@@ -603,17 +642,34 @@ IMPORTERS = {
 }
 
 
+# 模板 key 与实际落库表名不一致的映射
+REAL_TABLE_OF = {"supplier_monthly_data": "supplier_carbon_data"}
+
+
 def list_importable_tables():
-    """列出所有可导入的表"""
+    """列出所有可导入的表，并带真实落库表的当前行数（供前端显示真实状态，替代硬编码判断）"""
     result = []
+    conn = db(); c = conn.cursor()
+    existing = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for key in TABLE_ORDER:
         t = TEMPLATES[key]
+        real = REAL_TABLE_OF.get(key, key)
+        row_count = None
+        if real in existing:
+            try:
+                row_count = c.execute(f"SELECT COUNT(*) FROM {real}").fetchone()[0]
+            except Exception:
+                row_count = None
         result.append({
             "table_name": key,
             "title": t["title"],
             "desc": t["desc"],
             "field_count": len(t["fields"]),
+            "target_table": real,
+            "table_exists": real in existing,
+            "row_count": row_count,
         })
+    conn.close()
     return result
 
 

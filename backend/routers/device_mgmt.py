@@ -2,7 +2,7 @@
 import datetime
 from fastapi import APIRouter, Query, Request, Depends
 from db import get_db, ok
-from auth import require_perm_user
+from auth import require_perm_user, write_op_log
 
 router = APIRouter(prefix="/api/device", tags=["设备管理"])
 
@@ -101,7 +101,7 @@ def _get_child_wc_ids(c, parent_id):
 
 
 @router.put("/{device_id}")
-async def update_device(device_id: int, request: Request, _: dict = Depends(require_perm_user("edit_config"))):
+async def update_device(device_id: int, request: Request, op: dict = Depends(require_perm_user("edit_config"))):
     """更新设备档案属性（计量层级/工艺分类/输入能源/输出影响因子/重点级别/系统等）"""
     try:
         payload = await request.json()
@@ -133,4 +133,7 @@ async def update_device(device_id: int, request: Request, _: dict = Depends(requ
     c.execute(f"UPDATE devices SET {','.join(sets)} WHERE id=?", vals + [device_id])
     rc = c.rowcount
     conn.commit(); conn.close()
+    if rc:
+        changed = "；".join(f"{k}={payload[k]}" for k in allowed if k in payload and payload[k] is not None)
+        write_op_log(op, "修改设备档案", f"devices#{device_id}", changed[:900])
     return ok({"updated": rc})

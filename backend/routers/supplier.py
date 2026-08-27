@@ -1,8 +1,8 @@
 """知微能碳 — 供应商管理 API"""
 from fastapi import APIRouter, Query, UploadFile, File, Depends
 from db import get_db, ok, err
-from auth import hash_password, require_perm_user
-from data_import import import_excel, generate_template_excel
+from auth import hash_password, require_perm_user, write_op_log
+from data_import import import_excel, generate_template_excel, log_import
 import tempfile, os, json
 
 router = APIRouter(prefix="/api/admin/suppliers", tags=["供应商管理"])
@@ -39,7 +39,7 @@ def list_suppliers(page: int = 1, page_size: int = 20):
 
 
 @router.post("")
-async def create_supplier(body: dict, _: dict = Depends(require_perm_user("edit_config"))):
+async def create_supplier(body: dict, op: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     _ensure_tables(c, conn)
     c.execute("INSERT INTO suppliers (supplier_code, supplier_name, contact_person, contact_email, contact_phone) VALUES (?,?,?,?,?)",
@@ -53,21 +53,26 @@ async def create_supplier(body: dict, _: dict = Depends(require_perm_user("edit_
     c.execute("INSERT INTO supplier_users (supplier_id, username, password_hash) VALUES (?,?,?)",
               (sid, username, hash_password(pwd)))
     conn.commit(); conn.close()
+    write_op_log(op, "新增供应商", f"suppliers#{sid}",
+                 f"编码={body['supplier_code']} 名称={body['supplier_name']} 账号={username}")
     return ok({"id": sid, "username": username, "password": pwd, "message": f"供应商已创建，账号：{username}"})
 
 
 @router.delete("/{supplier_id}")
-def delete_supplier(supplier_id: int, _: dict = Depends(require_perm_user("edit_config"))):
+def delete_supplier(supplier_id: int, op: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
+    row = c.execute("SELECT supplier_code, supplier_name FROM suppliers WHERE id=?", (supplier_id,)).fetchone()
     c.execute("DELETE FROM suppliers WHERE id=?", (supplier_id,))
     c.execute("DELETE FROM supplier_users WHERE supplier_id=?", (supplier_id,))
     c.execute("DELETE FROM supplier_carbon_data WHERE supplier_id=?", (supplier_id,))
     conn.commit(); conn.close()
+    write_op_log(op, "删除供应商", f"suppliers#{supplier_id}",
+                 f"编码={row['supplier_code']} 名称={row['supplier_name']}" if row else "记录不存在")
     return ok({"message": "已删除"})
 
 
 @router.post("/{supplier_id}/reset_password")
-def reset_supplier_password(supplier_id: int, _: dict = Depends(require_perm_user("edit_config"))):
+def reset_supplier_password(supplier_id: int, op: dict = Depends(require_perm_user("edit_config"))):
     conn = get_db(); c = conn.cursor()
     pwd = _gen_password()
     c.execute("UPDATE supplier_users SET password_hash=? WHERE supplier_id=?", (hash_password(pwd), supplier_id))
@@ -75,6 +80,7 @@ def reset_supplier_password(supplier_id: int, _: dict = Depends(require_perm_use
     conn.commit(); conn.close()
     if not row:
         return err("供应商不存在")
+    write_op_log(op, "重置供应商密码", f"suppliers#{supplier_id}", f"账号={row['username']}")
     return ok({"username": row['username'], "password": pwd, "message": "密码已重置"})
 
 
@@ -98,8 +104,10 @@ def get_supplier_data(supplier_id: int):
 
 
 @router.post("/import")
-async def import_suppliers(file: UploadFile = File(...), _: dict = Depends(require_perm_user("edit_config"))):
+async def import_suppliers(file: UploadFile = File(...), op: dict = Depends(require_perm_user("edit_config"))):
+    who = op.get("real_name") or op.get("username")
     if not file.filename.endswith((".xlsx", ".xls")):
+        log_import("suppliers", file.filename, 0, "failed", "仅支持 .xlsx 格式", who)
         return err("仅支持 .xlsx 格式")
     suffix = ".xlsx" if file.filename.endswith(".xlsx") else ".xls"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -109,7 +117,12 @@ async def import_suppliers(file: UploadFile = File(...), _: dict = Depends(requi
     try:
         result, error = import_excel(tmp_path, "suppliers")
         if error:
+            log_import("suppliers", file.filename, 0, "failed", error, who)
+            write_op_log(op, "供应商导入失败", "suppliers", f"文件={file.filename} 原因={error}")
             return err(str(error))
+        imported = (result or {}).get("imported", 0)
+        log_import("suppliers", file.filename, imported, "success" if imported else "failed", "", who)
+        write_op_log(op, "供应商导入", "suppliers", f"文件={file.filename} 导入{imported}条")
         return ok(result)
     finally:
         try: os.unlink(tmp_path)

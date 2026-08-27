@@ -83,6 +83,29 @@ def require_perm(perm: str):
     return checker
 
 
+def write_op_log(user, action: str, target: str = "", details: str = ""):
+    """写操作日志到 operation_logs（审计留痕）。
+
+    user 可以是 require_perm_user 返回的 token payload（dict），也可以是字符串用户名。
+    日志写入失败不影响主业务，仅打印告警。
+    """
+    if isinstance(user, dict):
+        username = user.get("username") or user.get("real_name") or "unknown"
+    else:
+        username = str(user or "unknown")
+    try:
+        conn = get_db(); c = conn.cursor()
+        c.execute("""CREATE TABLE IF NOT EXISTS operation_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, username VARCHAR(50), action VARCHAR(50),
+            target VARCHAR(200), details TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+        c.execute("INSERT INTO operation_logs (username, action, target, details, created_at) VALUES (?,?,?,?,?)",
+                  (username, action, target, details,
+                   datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit(); conn.close()
+    except Exception as e:
+        print(f"[write_op_log] 写审计日志失败: {e}")
+
+
 def require_perm_user(perm: str | None = None):
     """依赖工厂：校验登录（及可选权限），返回完整 token payload（含 username/role/real_name）。
 

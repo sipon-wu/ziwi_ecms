@@ -45,6 +45,17 @@ export const useEnergyStore = defineStore('energy', () => {
     return await res.json()
   }
 
+  // 通用写请求（PUT / DELETE / PATCH），返回完整响应体以便读 code/message
+  async function requestRaw(path, method = 'POST', body) {
+    const opts = { method }
+    if (body !== undefined) {
+      opts.headers = { 'Content-Type': 'application/json' }
+      opts.body = JSON.stringify(body)
+    }
+    const res = await fetch(`${API}${path}`, opts)
+    return await res.json()
+  }
+
   return { queryDate, summary, trend, ranking, realtime, alarms, currentRoute,
-           initDashboard, fetchRealtime, fetchAlarms, fetchJSONRaw, postJSONRaw, API }
+           initDashboard, fetchRealtime, fetchAlarms, fetchJSONRaw, postJSONRaw, requestRaw, API }
 })

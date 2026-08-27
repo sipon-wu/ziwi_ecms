@@ -8,7 +8,7 @@
       <span class="hint">展示能源从购入→转换→分配→利用的全过程流动与损耗</span>
     </div>
 
-    <div v-if="data" class="section">
+    <div class="section">
       <h3>总能流图 <small>（kWh）</small></h3>
       <div ref="chart" style="width:100%;height:520px"></div>
     </div>
@@ -78,7 +78,8 @@ async function load() {
 function render() {
   if (!chart.value || !data.value) return
   if (!ch) ch = echarts.init(chart.value)
-
+  // 彻底清除旧图，避免切换日期时 echarts 复用旧节点/连线导致“无变化”
+  ch.clear()
   ch.setOption({
     tooltip: {
       trigger: 'item',
@@ -92,7 +93,6 @@ function render() {
     },
     series: [{
       type: 'sankey',
-      layout: 'none',
       emphasis: { focus: 'adjacency' },
       nodeAlign: 'left',
       layoutIterations: 32,
@@ -102,6 +102,7 @@ function render() {
       lineStyle: { color: 'gradient', curveness: 0.5, opacity: 0.3 },
     }],
   }, true)
+  ch.resize()
 }
 
 onMounted(load)

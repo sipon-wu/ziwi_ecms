@@ -54,8 +54,34 @@
           <td>{{ i + 1 }}</td>
           <td>{{ t.title }}</td>
           <td class="td-desc">{{ t.desc }}</td>
-          <td><span class="badge" :class="i < 9 ? 'badge-green' : 'badge-orange'">{{ i < 9 ? 'DB已有' : '需导入' }}</span></td>
+          <td>
+            <span v-if="t.table_exists" class="badge badge-green">
+              DB已有 · {{ t.row_count ?? 0 }} 行
+            </span>
+            <span v-else class="badge badge-orange">需导入</span>
+          </td>
           <td><button class="btn-link" @click="selectedTable=t.table_name; downloadTemplate()">下载模板</button></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- 导入历史 -->
+  <div class="section">
+    <h3 class="section-title">🕘 导入历史</h3>
+    <p v-if="logsLoading" class="desc">加载中…</p>
+    <p v-else-if="!importLogs.length" class="desc">暂无导入记录</p>
+    <table v-else>
+      <thead>
+        <tr><th>#</th><th>导入时间</th><th>数据表</th><th>导入条数</th><th>操作人</th></tr>
+      </thead>
+      <tbody>
+        <tr v-for="(l, i) in importLogs" :key="i">
+          <td>{{ i + 1 }}</td>
+          <td>{{ l.created_at }}</td>
+          <td>{{ l.table_name }}</td>
+          <td>{{ l.records_imported ?? '-' }}</td>
+          <td>{{ l.imported_by || l.status || '-' }}</td>
         </tr>
       </tbody>
     </table>
@@ -72,17 +98,33 @@ const tables = ref([])
 const selectedTable = ref('')
 const resultMsg = ref('')
 const resultOk = ref(false)
+const importLogs = ref([])
+const logsLoading = ref(false)
 
 const selectedDesc = computed(() => {
   const t = tables.value.find(t => t.table_name === selectedTable.value)
   return t ? t.desc : ''
 })
 
-onMounted(async () => {
+async function loadTables() {
   try {
     const d = await store.fetchJSONRaw('/api/import/tables')
     tables.value = d?.tables || []
   } catch { tables.value = [] }
+}
+
+async function loadLogs() {
+  logsLoading.value = true
+  try {
+    const d = await store.fetchJSONRaw('/api/import/logs')
+    importLogs.value = d?.items || []
+  } catch { importLogs.value = [] }
+  finally { logsLoading.value = false }
+}
+
+onMounted(async () => {
+  await loadTables()
+  await loadLogs()
 })
 
 async function downloadTemplate() {
@@ -120,6 +162,8 @@ async function uploadFile(e) {
     if (d.code === 0) {
       resultMsg.value = `✅ 导入成功！共导入 <b>${d.data.imported}</b> 条记录到「${d.data.title}」`
       resultOk.value = true
+      loadTables()
+      loadLogs()
     } else {
       resultMsg.value = `⚠️ 导入失败：${d.message}`
       resultOk.value = false

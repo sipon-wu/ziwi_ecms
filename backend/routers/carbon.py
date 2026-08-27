@@ -2,7 +2,7 @@
 import json
 from fastapi import APIRouter, Query, Depends
 from db import get_db, ok
-from auth import require_perm, require_perm_user
+from auth import require_perm, require_perm_user, write_op_log
 from datetime import datetime, timedelta
 
 NOW = lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -169,9 +169,22 @@ def supply_chain_carbon():
     suppliers = []
     for r in rows:
         d = dict(r)
-        d['annual_co2_ton'] = round((d.pop('calculated_co2_kg') or 0) * 12 / 1000, 2)
+        annual = round((d.pop('calculated_co2_kg') or 0) * 12 / 1000, 2)
+        score = round(d.get('carbon_score') or 0, 1)
+        level = d.get('carbon_level') or ''
+        # 统一对外字段名（前端读 score/grade/annual_emission）；同时保留库内原名兼容旧调用
+        d.update({"score": score, "grade": level, "annual_emission": annual,
+                  "carbon_score": score, "carbon_level": level, "annual_co2_ton": annual})
         suppliers.append(d)
-    return ok({"suppliers": suppliers})
+    grade_dist = {}
+    for s in suppliers:
+        g = s["grade"] or "未评级"
+        grade_dist[g] = grade_dist.get(g, 0) + 1
+    total_annual = round(sum(s["annual_emission"] for s in suppliers), 2)
+    avg_score = round(sum(s["score"] for s in suppliers) / len(suppliers), 1) if suppliers else 0
+    return ok({"suppliers": suppliers, "supplier_count": len(suppliers),
+               "grade_distribution": grade_dist, "total_annual_emission": total_annual,
+               "avg_score": avg_score})
 
 
 @router.get("/api/carbon/budget")
@@ -293,4 +306,7 @@ async def carbon_audit_submit(payload: dict, user: dict = Depends(require_perm_u
             "VALUES (?,?,?,?,?,?,?,?)",
             (year, overall, opinion, by, NOW(), items_json, stages_json, NOW()))
     conn.commit(); conn.close()
+    write_op_log(user, "提交碳核查", f"carbon_audit#{year}",
+                 f"阶段={STAGE_LABELS.get(stage, stage or '清单')} 结论={AUDIT_STATUS_TEXT.get(status, status or '-')} "
+                 f"整体={AUDIT_STATUS_TEXT.get(overall, overall)} 意见={opinion or '(空)'}")
     return ok({"message": "已保存核查结论", "year": year, "stage": stage, "audit_status": overall})

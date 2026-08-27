@@ -97,6 +97,12 @@ async function load() {
 
 function renderChart() {
   if (!chartRef.value || !dailyKwh.value.length) return
+  // 查询时 loading 切换会销毁并重建图表容器，旧实例绑定的 DOM 已脱离文档；
+  // 若不重建实例，setOption 会更新到离屏旧 canvas，可见的新图永远停在首帧。
+  if (chartIns && chartIns.getDom() !== chartRef.value) {
+    chartIns.dispose()
+    chartIns = null
+  }
   if (!chartIns) chartIns = echarts.init(chartRef.value)
 
   chartIns.setOption({
