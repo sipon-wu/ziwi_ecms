@@ -38,23 +38,47 @@ def energy_intensity(start_date: str = Query(default=D7), end_date: str = Query(
 @router.get("/api/analysis/benchmark")
 def analysis_benchmark(device_group: str = Query(default=None), date: str = Query(default=D1)):
     conn = get_db(); c = conn.cursor()
-    # 动态获取工作中心列表，不使用硬编码映射
-    work_centers = [r['name'] for r in c.execute("SELECT name FROM device_groups ORDER BY id").fetchall()]
-    if device_group and device_group in work_centers:
-        name = device_group
-    else:
-        name = work_centers[0] if work_centers else "001-喷油螺杆大机组"
-    rated = c.execute("SELECT rated_kw FROM device_groups WHERE name=?", (name,)).fetchone()
-    rated_kw = rated['rated_kw'] if rated else 132
-    # 通过设备名直接查询该设备组的平均功率
-    avg_pwr = c.execute("SELECT AVG(power_kw) FROM device_energy WHERE device_name=? AND timestamp>=? AND timestamp<=?",
-                        (name, f"{date} 00:00:00", f"{date} 23:55:00")).fetchone()[0] or 0
+    # 对标单元取「有设备归属的部门 work_center(WC-DEPT-*)」。
+    # 注意：原 10 个空压机组(device_groups / WC-001~WC-010)在 DNA 真实数据中无任何设备归属，
+    # 用其组名去 device_energy 查实际功率必为 0，故改为按部门维度(既有额定功率又有真实能耗)。
+    groups = [r['name'] for r in c.execute(
+        "SELECT wc.name FROM work_centers wc WHERE wc.code LIKE 'WC-DEPT%' "
+        "AND EXISTS (SELECT 1 FROM devices d WHERE d.work_center_id=wc.id) "
+        "ORDER BY wc.id").fetchall()]
+    if not groups:
+        groups = [r['name'] for r in c.execute(
+            "SELECT name FROM work_centers WHERE code LIKE 'WC-DEPT%' ORDER BY id").fetchall()]
+    name = device_group if device_group in groups else (groups[0] if groups else None)
+    if not name:
+        conn.close()
+        return ok({"device_group": None, "rated_kw": 0, "actual_avg_kw": 0,
+                   "load_rate_pct": 0, "benchmark_level": "待提升", "is_pass": False,
+                   "available_groups": groups, "date": date})
+    # 所选日期无能耗数据时，回退到数据库中最新的一天（避免空页）
+    cnt = c.execute("""SELECT COUNT(*) FROM device_energy de JOIN devices d ON d.id=de.device_id
+        WHERE d.work_center_id=(SELECT id FROM work_centers WHERE name=?) AND de.timestamp>=? AND de.timestamp<=?""",
+        (name, f"{date} 00:00:00", f"{date} 23:55:00")).fetchone()[0]
+    if cnt == 0:
+        max_ts = c.execute("SELECT MAX(timestamp) FROM device_energy").fetchone()[0] or ''
+        if max_ts:
+            date = max_ts[:10]
+    # 额定功率 = 组内设备额定功率之和
+    rated = c.execute("SELECT COALESCE(SUM(d.rated_power),0) FROM devices d "
+                      "JOIN work_centers wc ON wc.id=d.work_center_id WHERE wc.name=?", (name,)).fetchone()[0] or 0
+    # 实际平均功率 = 组内每台设备当日平均功率之和（多台设备时按台求和，避免跨设备平均失真）
+    rows = c.execute("""SELECT AVG(de.power_kw) as a FROM device_energy de
+        JOIN devices d ON d.id=de.device_id JOIN work_centers wc ON wc.id=d.work_center_id
+        WHERE wc.name=? AND de.timestamp>=? AND de.timestamp<=? GROUP BY de.device_id""",
+        (name, f"{date} 00:00:00", f"{date} 23:55:00")).fetchall()
+    actual = sum((r['a'] or 0) for r in rows)
     conn.close()
-    load_rate = round(avg_pwr / rated_kw * 100, 1) if rated_kw else 0
+    rated_kw = round(rated, 2)
+    actual_avg = round(actual, 2)
+    load_rate = round(actual / rated * 100, 1) if rated else 0
     level = "一级能效" if load_rate >= 75 else ("二级能效" if load_rate >= 60 else "待提升")
-    return ok({"device_group": name, "rated_kw": rated_kw, "actual_avg_kw": round(avg_pwr, 2),
+    return ok({"device_group": name, "rated_kw": rated_kw, "actual_avg_kw": actual_avg,
                "load_rate_pct": load_rate, "benchmark_level": level, "is_pass": load_rate >= 60,
-               "available_groups": work_centers})
+               "available_groups": groups, "date": date})
 
 
 @router.get("/api/analysis/balance")
