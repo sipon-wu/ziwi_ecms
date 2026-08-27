@@ -1,6 +1,8 @@
 """知微能碳 — 碳资产 / 组织碳管理 / 系统管理 API"""
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Depends
 from db import get_db, ok, err
+from config import ROLE_PERMISSIONS
+from auth import require_perm_user, hash_password
 from datetime import datetime, timedelta
 
 T = datetime.now(); D1 = (T - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -81,10 +83,11 @@ sys_router = APIRouter(tags=["系统管理"])
 
 
 @sys_router.get("/api/system/users")
-def system_users():
-    return ok({"users": [{"id": 1, "username": "admin", "role": "超级管理员", "created_at": "2026-01-01"},
-                         {"id": 2, "username": "zhangwei", "role": "操作员", "created_at": "2026-03-15"},
-                         {"id": 3, "username": "lihua", "role": "审核员", "created_at": "2026-04-01"}]})
+def system_users(_: dict = Depends(require_perm_user("user_manage"))):
+    conn = get_db(); c = conn.cursor()
+    rows = c.execute("SELECT id, username, role, real_name, status, created_at FROM users ORDER BY id").fetchall()
+    conn.close()
+    return ok({"users": [dict(r) for r in rows]})
 
 
 @sys_router.get("/api/system/config")
@@ -136,3 +139,112 @@ def peak_valley(date: str = Query(default=D1)):
     peak = max(hrs, key=lambda x: x['avg_kw']) if hrs else {}
     valley = min(hrs, key=lambda x: x['avg_kw']) if hrs else {}
     return ok({"date": date, "hours": hrs, "peak": peak, "valley": valley})
+
+
+# ============ 用户管理（真实 CRUD，仅超管 user_manage） ============
+def ensure_role_permissions():
+    conn = get_db(); c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS role_permissions (
+        role VARCHAR(20), perm VARCHAR(30), PRIMARY KEY(role, perm))""")
+    if c.execute("SELECT COUNT(*) FROM role_permissions").fetchone()[0] == 0:
+        for role, perms in ROLE_PERMISSIONS.items():
+            for p in perms:
+                c.execute("INSERT INTO role_permissions (role, perm) VALUES (?,?)", (role, p))
+    conn.commit(); conn.close()
+
+
+ensure_role_permissions()
+
+
+@sys_router.post("/api/system/users")
+async def create_user(body: dict, _: dict = Depends(require_perm_user("user_manage"))):
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+    role = body.get("role", "guest")
+    real_name = (body.get("real_name") or "").strip()
+    if not username or not password:
+        return err("用户名和密码不能为空")
+    if role not in ROLE_PERMISSIONS:
+        return err("非法角色")
+    conn = get_db(); c = conn.cursor()
+    if c.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone():
+        conn.close(); return err("用户名已存在")
+    c.execute("INSERT INTO users (username, password_hash, role, real_name) VALUES (?,?,?,?)",
+              (username, hash_password(password), role, real_name))
+    uid = c.lastrowid; conn.commit(); conn.close()
+    return ok({"id": uid, "message": "用户已创建"})
+
+
+@sys_router.put("/api/system/users/{uid}")
+async def update_user(uid: int, body: dict, _: dict = Depends(require_perm_user("user_manage"))):
+    conn = get_db(); c = conn.cursor()
+    if not c.execute("SELECT id FROM users WHERE id=?", (uid,)).fetchone():
+        conn.close(); return err("用户不存在")
+    sets, vals = [], []
+    if "role" in body and body["role"] in ROLE_PERMISSIONS:
+        sets.append("role=?"); vals.append(body["role"])
+    if body.get("real_name"):
+        sets.append("real_name=?"); vals.append(body["real_name"])
+    if body.get("password"):
+        sets.append("password_hash=?"); vals.append(hash_password(body["password"]))
+    if sets:
+        c.execute(f"UPDATE users SET {','.join(sets)} WHERE id=?", vals + [uid])
+        conn.commit()
+    conn.close()
+    return ok({"updated": 1})
+
+
+@sys_router.delete("/api/system/users/{uid}")
+async def delete_user(uid: int, _: dict = Depends(require_perm_user("user_manage"))):
+    conn = get_db(); c = conn.cursor()
+    row = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    if not row:
+        conn.close(); return err("用户不存在")
+    if row["role"] == "super_admin":
+        cnt = c.execute("SELECT COUNT(*) FROM users WHERE role='super_admin'").fetchone()[0]
+        if cnt <= 1:
+            conn.close(); return err("至少保留一个超级管理员")
+    c.execute("DELETE FROM users WHERE id=?", (uid,))
+    conn.commit(); conn.close()
+    return ok({"message": "已删除"})
+
+
+# ============ 系统配置写（仅超管 system_config） ============
+@sys_router.put("/api/system/config")
+async def update_config(body: dict, _: dict = Depends(require_perm_user("system_config"))):
+    items = body if isinstance(body, list) else [body]
+    conn = get_db(); c = conn.cursor()
+    for it in items:
+        k = it.get("config_key"); v = it.get("config_value")
+        if k:
+            c.execute("UPDATE system_config SET config_value=? WHERE config_key=?", (v, k))
+    conn.commit(); conn.close()
+    return ok({"message": "已保存"})
+
+
+# ============ 角色权限管理（真实 CRUD，仅超管 user_manage） ============
+@sys_router.get("/api/system/role_permissions")
+def get_role_perms(_: dict = Depends(require_perm_user("user_manage"))):
+    conn = get_db(); c = conn.cursor()
+    rows = c.execute("SELECT role, perm FROM role_permissions").fetchall()
+    conn.close()
+    d = {}
+    for r in rows:
+        d.setdefault(r["role"], []).append(r["perm"])
+    return ok({"role_permissions": d})
+
+
+@sys_router.put("/api/system/role_permissions")
+async def set_role_perms(body: dict, _: dict = Depends(require_perm_user("user_manage"))):
+    role = body.get("role")
+    perms = body.get("perms", [])
+    if role not in ROLE_PERMISSIONS:
+        return err("非法角色")
+    allowed = {"view_data", "edit_config", "export_report", "user_manage", "audit", "system_config"}
+    conn = get_db(); c = conn.cursor()
+    c.execute("DELETE FROM role_permissions WHERE role=?", (role,))
+    for p in perms:
+        if p in allowed:
+            c.execute("INSERT INTO role_permissions (role, perm) VALUES (?,?)", (role, p))
+    conn.commit(); conn.close()
+    return ok({"message": "已保存"})

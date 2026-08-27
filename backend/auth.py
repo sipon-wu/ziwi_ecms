@@ -5,6 +5,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
 import bcrypt
 from config import SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_HOURS, ROLE_PERMISSIONS
+from db import get_db
 
 security = HTTPBearer(auto_error=False)
 
@@ -45,6 +46,17 @@ def unauthorized():
     raise HTTPException(status_code=401, detail="未登录")
 
 
+def _role_perms(role):
+    """运行时从 role_permissions 表读取角色权限；表不可用（未初始化）时回退代码常量。"""
+    try:
+        conn = get_db(); c = conn.cursor()
+        rows = c.execute("SELECT perm FROM role_permissions WHERE role=?", (role,)).fetchall()
+        conn.close()
+        return set(r["perm"] for r in rows)
+    except Exception:
+        return ROLE_PERMISSIONS.get(role, set())
+
+
 def get_role_from_request(request: Request) -> str | None:
     """从 Cookie 或 Authorization 头中取出 JWT 并解析角色；无效/缺失返回 None。"""
     token = request.cookies.get("token") or ""
@@ -65,7 +77,7 @@ def require_perm(perm: str):
         role = get_role_from_request(request)
         if role is None:
             raise HTTPException(status_code=401, detail="未登录或登录已过期")
-        if perm not in ROLE_PERMISSIONS.get(role, set()):
+        if perm not in _role_perms(role):
             raise HTTPException(status_code=403, detail=f"当前账号无[{perm}]权限")
         return role
     return checker
@@ -86,7 +98,7 @@ def require_perm_user(perm: str | None = None):
             raise HTTPException(status_code=401, detail="未登录或登录已过期")
         payload = decode_token(token)  # 无效/过期 → 401
         role = payload.get("role")
-        if perm is not None and perm not in ROLE_PERMISSIONS.get(role, set()):
+        if perm is not None and perm not in _role_perms(role):
             raise HTTPException(status_code=403, detail=f"当前账号无[{perm}]权限")
         return payload
     return checker

@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from auth import hash_password, verify_password, create_token, decode_token
-from db import ok, err
+from db import ok, err, get_db
 import os, json
 
 router = APIRouter(prefix="/api/auth", tags=["用户认证"])
@@ -22,22 +22,41 @@ USERS = {
 UID_MAP = {"admin": 1, "auditor": 2, "operator": 3, "guest": 4}
 
 
+def ensure_users():
+    """启动时确保 users 表存在并以硬编码账号种子化（仅首次，不覆盖已有账号）。"""
+    conn = get_db(); c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username VARCHAR(50) UNIQUE,
+        password_hash VARCHAR(128),
+        role VARCHAR(20),
+        real_name VARCHAR(50),
+        status VARCHAR(20) DEFAULT 'active',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    if c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        for u, info in USERS.items():
+            c.execute("INSERT INTO users (username, password_hash, role, real_name) VALUES (?,?,?,?)",
+                      (u, info["password_hash"], info["role"], info["real_name"]))
+    conn.commit(); conn.close()
+
+
 @router.post("/login")
 async def login(body: dict):
     username = body.get("username", "")
     password = body.get("password", "")
     if not username or not password:
         return err("用户名和密码不能为空")
-
-    user = USERS.get(username)
-    if user and verify_password(password, user["password_hash"]):
+    conn = get_db(); c = conn.cursor()
+    row = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    conn.close()
+    if row and verify_password(password, row["password_hash"]):
         token = create_token({
-            "user_id": UID_MAP.get(username, 9),
-            "username": username, "role": user["role"], "real_name": user["real_name"],
+            "user_id": row["id"], "username": username,
+            "role": row["role"], "real_name": row["real_name"],
         })
         resp = JSONResponse(content=ok({
             "token": token,
-            "user": {"username": username, "role": user["role"], "real_name": user["real_name"]}
+            "user": {"username": username, "role": row["role"], "real_name": row["real_name"]}
         }))
         resp.set_cookie(key="token", value=token, httponly=True, max_age=86400, samesite="lax")
         return resp
@@ -71,3 +90,7 @@ async def logout():
     resp = JSONResponse(content=ok({"message": "已退出"}))
     resp.delete_cookie("token")
     return resp
+
+
+# 服务启动时确保 users 表与种子账号存在
+ensure_users()
