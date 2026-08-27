@@ -11,6 +11,16 @@
 
     <div v-if="loading" class="loading">加载中...</div>
 
+    <!-- 设备筛选（穿透到具体设备） -->
+    <div class="filter-bar" v-if="activeTab !== 'rules' && !loading">
+      <label>按设备筛选：</label>
+      <select v-model="filterDevice" @change="switchTab(activeTab)">
+        <option value="">全部设备</option>
+        <option v-for="d in deviceOptions" :key="d" :value="d">{{ d }}</option>
+      </select>
+      <span class="filter-hint" v-if="filterDevice">当前筛选：{{ filterDevice }}</span>
+    </div>
+
     <!-- 实时/历史报警表格 -->
     <div class="section" v-if="activeTab !== 'rules' && !loading">
       <table v-if="alarms.length">
@@ -186,6 +196,8 @@ const activeTab = ref('active')
 const alarms = ref([])
 const rules = ref([])
 const showAddRule = ref(false)
+const deviceOptions = ref([])
+const filterDevice = ref('')
 const newRule = ref({
   name: '',
   device_name: '',
@@ -235,10 +247,12 @@ async function switchTab(tab) {
   loading.value = true
   try {
     if (tab === 'active') {
-      const resp = await store.fetchJSONRaw('/api/monitoring/alarms?status=active')
+      const qs = filterDevice.value ? '&meter_name=' + encodeURIComponent(filterDevice.value) : ''
+      const resp = await store.fetchJSONRaw('/api/monitoring/alarms?status=active' + qs)
       alarms.value = resp?.items || resp || []
     } else if (tab === 'history') {
-      const resp = await store.fetchJSONRaw('/api/monitoring/alarms?status=all')
+      const qs = filterDevice.value ? '&meter_name=' + encodeURIComponent(filterDevice.value) : ''
+      const resp = await store.fetchJSONRaw('/api/monitoring/alarms?status=all' + qs)
       alarms.value = resp?.items || resp || []
     } else if (tab === 'rules') {
       const resp = await store.fetchJSONRaw('/api/monitoring/alarm_rules')
@@ -255,7 +269,13 @@ function submitRule() {
   newRule.value = { name: '', device_name: '', metric: '', condition: '>', threshold: 0, level: 'warning' }
 }
 
-onMounted(() => { switchTab('active') })
+async function loadDeviceOptions() {
+  try {
+    const r = await store.fetchJSONRaw('/api/device/list')
+    deviceOptions.value = (r?.devices || []).map(d => d.device_name).filter(Boolean)
+  } catch (e) { /* ignore */ }
+}
+onMounted(() => { loadDeviceOptions(); switchTab('active') })
 </script>
 
 <style scoped>

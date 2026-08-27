@@ -163,9 +163,10 @@ def monthly_production(year: int = Query(default=2026)):
 @router.get("/api/analysis/monthly_energy")
 def monthly_energy(year: int = Query(default=2026)):
     conn = get_db(); c = conn.cursor()
+    # 与 monthly_device_energy 同源(device_energy)，保证下钻"各设备之和=月份柱"对账一致
     rows = c.execute("""SELECT CAST(strftime('%m', timestamp) AS INTEGER) AS m,
-                               SUM(total_energy_kwh) AS k
-                        FROM energy_records
+                               SUM(energy_kwh) AS k
+                        FROM device_energy
                         WHERE strftime('%Y', timestamp) = ?
                         GROUP BY m ORDER BY m""", (str(year),)).fetchall()
     data = [0.0] * 12
@@ -180,15 +181,18 @@ def monthly_device_energy(year: int = Query(default=2026), month: int = Query(de
     conn = get_db(); c = conn.cursor()
     m = str(month).zfill(2)
     like = f"{year}-{m}-%"
-    rows = c.execute("""SELECT de.device_name AS device_name,
+    # 按 device_id 分组(避免同名设备串味)，回传真实 device_code 供下钻
+    rows = c.execute("""SELECT de.device_id AS device_id, de.device_name AS device_name,
+                               d.device_code AS device_code,
                                SUM(de.energy_kwh) AS k
                         FROM device_energy de
+                        LEFT JOIN devices d ON d.id = de.device_id
                         WHERE de.timestamp LIKE ?
-                        GROUP BY de.device_name
+                        GROUP BY de.device_id
                         ORDER BY k DESC""", (like,)).fetchall()
-    devices = [{"device_id": None,
+    devices = [{"device_id": r['device_id'],
                 "device_name": r['device_name'],
-                "device_code": r['device_name'],
+                "device_code": r['device_code'] or r['device_name'],
                 "energy_kwh": round(r['k'] or 0, 2)} for r in rows]
     conn.close()
     return ok({"year": year, "month": month, "devices": devices})

@@ -24,14 +24,15 @@ def monitoring_current(view: str = "groups"):
     de_latest = c.execute("SELECT MAX(timestamp) FROM device_energy").fetchone()[0] or latest
 
     if view == "groups":
-        rows = c.execute("""SELECT de.device_name as name, d.rated_power as rated_power,
+        # 按 device_id 分组，避免同名设备(如"工业风扇"x24台)被串味合并；rated_power 取该设备真实值
+        rows = c.execute("""SELECT de.device_id as device_id, de.device_name as name, d.rated_power as rated_power,
             SUM(de.power_kw) as total_pw, AVG(de.power_kw) as avg_pw,
             AVG(de.power_factor) as avg_pf, SUM(de.current_a) as total_a
             FROM device_energy de
             LEFT JOIN devices d ON d.id = de.device_id
-            WHERE de.timestamp=? GROUP BY de.device_name ORDER BY total_pw DESC""",
+            WHERE de.timestamp=? GROUP BY de.device_id ORDER BY total_pw DESC""",
                          (de_latest,)).fetchall()
-        devices = [{"name": r['name'], "active_power_kw": round(r['total_pw'], 2),
+        devices = [{"device_id": r['device_id'], "name": r['name'], "active_power_kw": round(r['total_pw'], 2),
                      "rated_power_kw": r['rated_power'] or 0,
                      "current_a": round(r['total_a'], 1),
                      "voltage_v": 380, "power_factor": round(r['avg_pf'], 3) if r['avg_pf'] else 0.92} for r in rows]
@@ -54,13 +55,23 @@ def monitoring_current(view: str = "groups"):
     })
 
 @router.get("/api/monitoring/alarms")
-def monitoring_alarms(status: str = "active", page: int = 1, page_size: int = 20):
+def monitoring_alarms(status: str = "active", device_group: str = "", meter_name: str = "",
+                      page: int = 1, page_size: int = 20):
     conn = get_db(); c = conn.cursor()
-    where = "WHERE status=?" if status != "all" else ""
-    params = (status,) if status != "all" else ()
+    where = "WHERE 1=1"
+    params = []
+    if status != "all":
+        where += " AND status=?"
+        params.append(status)
+    if device_group:
+        where += " AND device_group=?"
+        params.append(device_group)
+    if meter_name:
+        where += " AND meter_name=?"
+        params.append(meter_name)
     total = c.execute(f"SELECT COUNT(*) FROM alarms {where}", params).fetchone()[0]
     rows = c.execute(f"SELECT * FROM alarms {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
-                     params + (page_size, (page - 1) * page_size)).fetchall()
+                     params + [page_size, (page - 1) * page_size]).fetchall()
     conn.close()
     return ok({"total": total, "page": page, "items": [dict(r) for r in rows]})
 
