@@ -9,7 +9,7 @@
       <nav class="sidebar-nav">
         <template v-for="menu in menuTree" :key="menu.id">
           <div class="nav-submenu">
-            <div class="nav-item parent" :class="{ open: openMenus[menu.id] }" @click="toggleMenu(menu.id)">
+            <div class="nav-item parent" :class="{ open: openMenus[menu.id] }" @click="onParentClick($event, menu)">
               <svg v-if="menu.icon" class="nav-svg" width="18" height="18" viewBox="0 0 24 24" v-html="menu.icon"></svg>
               <span class="nav-label" v-show="!sidebarCollapsed">{{ menu.label }}</span>
               <svg class="nav-arrow" v-show="!sidebarCollapsed" viewBox="0 0 12 12"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
@@ -21,6 +21,15 @@
           </div>
         </template>
       </nav>
+      <!-- 折叠态一级菜单弹层（fixed 定位，绕过 sidebar overflow 裁剪；仅点击图标弹出，点击外部关闭） -->
+      <div v-if="flyout.id" class="nav-flyout" :style="{ top: flyout.top + 'px', left: flyout.left + 'px' }">
+        <div class="flyout-title" v-if="currentFlyoutMenu">{{ currentFlyoutMenu.label }}</div>
+        <router-link v-for="child in (currentFlyoutMenu ? currentFlyoutMenu.children : [])" :key="child.id"
+          :to="child.path" class="flyout-item" :class="{ active: isActive(child.path) }"
+          @click="onFlyoutClick(child)">
+          {{ child.label }}
+        </router-link>
+      </div>
       <div class="sidebar-footer" v-show="!sidebarCollapsed">
         <img :src="brand.appFooterLogo" class="footer-logo" alt="footer logo" />
         <span class="copyright">©{{ brand.appCopyrightOwner }}<span class="sep">|</span><a v-if="brand.appIcp" :href="'https://beian.miit.gov.cn'" target="_blank" rel="noopener" class="icp">{{ brand.appIcp }}</a></span>
@@ -308,6 +317,37 @@ function toggleMenu(id) {
 }
 function isActive(path) { return route.path === path }
 
+// 折叠态：一级菜单图标「点击」才弹出二级弹层；点击图标/弹层以外任意处关闭
+const flyout = reactive({ id: null, top: 0, left: 50 })
+const currentFlyoutMenu = computed(() => menuTree.value.find(m => m.id === flyout.id) || null)
+function onParentClick(e, menu) {
+  if (sidebarCollapsed.value) {
+    // 折叠态：点击图标切换弹层（仅点击，不再 hover 自动弹出）
+    if (flyout.id === menu.id) { flyout.id = null; return }
+    const rect = e.currentTarget.getBoundingClientRect()
+    flyout.top = rect.top
+    flyout.left = rect.right + 2
+    flyout.id = menu.id
+  } else {
+    toggleMenu(menu.id)
+  }
+}
+function onFlyoutClick(child) {
+  addTab(child)
+  // 不关闭弹层：点二级只跳转，弹层保持，直到点击图标/弹层以外才消失
+}
+// 点击图标或弹层之外的地方 → 关闭弹层
+function onDocClick(e) {
+  if (!flyout.id) return
+  const t = e.target
+  if (t && t.closest && (t.closest('.nav-flyout') || t.closest('.nav-submenu'))) return
+  flyout.id = null
+}
+// 切换到展开态时关闭弹层
+watch(() => sidebarCollapsed.value, (v) => { if (!v) flyout.id = null })
+onMounted(() => document.addEventListener('click', onDocClick))
+onUnmounted(() => document.removeEventListener('click', onDocClick))
+
 const breadcrumbs = computed(() => {
   const path = route.path
   const result = [{ label: '首页', path: '/dashboard' }]
@@ -397,6 +437,30 @@ function tick() { now.value = new Date().toLocaleString('zh-CN', { hour12: false
 /* 折叠态 */
 .collapsed .nav-item { padding: 10px 0; justify-content:center }
 .collapsed .nav-item.sub { display:none }
+
+/* 折叠态一级菜单弹层 */
+.nav-flyout {
+  position: fixed;
+  min-width: 172px;
+  background: #2b3035;
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 6px;
+  box-shadow: 0 8px 26px rgba(0,0,0,0.42);
+  padding: 6px;
+  z-index: 2000;
+}
+.nav-flyout .flyout-title {
+  font-size: 12px; color:#7a828a; padding: 6px 12px 5px;
+  border-bottom: 1px solid rgba(255,255,255,0.06); margin-bottom: 4px;
+  cursor: default; user-select: none; opacity: 0.7;
+}
+.flyout-item {
+  display: block; padding: 8px 12px; color: #adb5bd; font-size: 13px;
+  text-decoration: none; border-radius: 4px; white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+.flyout-item:hover { background: rgba(255,255,255,0.06); color: #e9ecef }
+.flyout-item.active { background: rgba(255,255,255,0.10); color: #e9ecef; font-weight: 500 }
 
 /* 图标 */
 .nav-svg { width: 20px; height: 20px; flex-shrink:0; color: #6c757d }
