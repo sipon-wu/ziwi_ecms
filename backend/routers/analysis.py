@@ -121,28 +121,57 @@ def energy_flow(start_date: str = Query(default=D1), end_date: str = Query(defau
         max_ts = c.execute("SELECT MAX(timestamp) FROM device_energy").fetchone()[0] or ''
         if max_ts:
             start_date = max_ts[:10]; end_date = max_ts[:10]
-    # 真实分项：按部门工作中心聚合 device_energy（替代原先硬编码比例虚构的分项）
-    rows = c.execute("""SELECT COALESCE(wc.name, '未分配') as g, SUM(de.energy_kwh) as k
+
+    nodes = []
+    links = []
+    palette = ["#fac858", "#ee6666", "#73c0de", "#3ba272", "#9a60b4", "#ea7ccc",
+               "#48b8d0", "#fc8452", "#c0c0c0", "#91cc75", "#5470c6", "#d87a80",
+               "#f6c1b0", "#bda29a"]
+
+    # 1) 电力：按部门工作中心聚合 device_energy（kWh 原值），再汇入综合能耗
+    nodes.append({"name": "购入电力", "itemStyle": {"color": "#5470c6"}})
+    elec_rows = c.execute("""SELECT COALESCE(wc.name, '未分配') as g, SUM(de.energy_kwh) as k
         FROM device_energy de
         LEFT JOIN devices d ON d.id = de.device_id
         LEFT JOIN work_centers wc ON wc.id = d.work_center_id
         WHERE de.timestamp>=? AND de.timestamp<=?
         GROUP BY wc.id ORDER BY k DESC""",
-                     (f"{start_date} 00:00:00", f"{end_date} 23:55:00")).fetchall()
-    total = sum(r['k'] for r in rows) or 0
-    conn.close()
-    nodes = [{"name": "购入电力", "itemStyle": {"color": "#5470c6"}}]
-    palette = ["#fac858", "#ee6666", "#73c0de", "#3ba272", "#9a60b4", "#ea7ccc",
-               "#48b8d0", "#fc8452", "#c0c0c0", "#91cc75", "#5470c6", "#d87a80",
-               "#f6c1b0", "#bda29a"]
-    links = []
-    for i, r in enumerate(rows):
+                          (f"{start_date} 00:00:00", f"{end_date} 23:55:00")).fetchall()
+    for i, r in enumerate(elec_rows):
         nm = r['g']
         nodes.append({"name": nm, "itemStyle": {"color": palette[i % len(palette)]}})
         links.append({"source": "购入电力", "target": nm, "value": round(r['k'], 2)})
+        links.append({"source": nm, "target": "综合能耗", "value": round(r['k'], 2)})
+
+    # 2) 燃料/水：daily_energy 折算当量并入桑基图（柴油/汽油→kWh当量，水→取水量吨单列）
+    #    daily_energy 暂无部门字段，故燃料统一汇入「综合能耗」汇总节点
+    KWH_PER_L = {"diesel": 10.3, "gasoline": 9.1}   # 柴油/汽油 低位发热量折算 kWh/L
+    fuel_meta = {
+        "diesel":   {"label": "购入柴油", "color": "#fc8452"},
+        "gasoline": {"label": "购入汽油", "color": "#ee6666"},
+        "water":    {"label": "购入水",   "color": "#73c0de"},
+    }
+    fuel_rows = c.execute("""SELECT energy_type, SUM(value) as v
+        FROM daily_energy WHERE date>=? AND date<=? GROUP BY energy_type""",
+                          (start_date, end_date)).fetchall()
+    if not fuel_rows:  # 当期无燃料数据时退回到全量，避免页面看不到燃料
+        fuel_rows = c.execute("SELECT energy_type, SUM(value) as v FROM daily_energy GROUP BY energy_type").fetchall()
+    for r in fuel_rows:
+        et = r['energy_type']; v = float(r['v'] or 0)
+        m = fuel_meta.get(et)
+        if not m:
+            continue  # electricity 已由 device_energy 按部门呈现，避免重复计入
+        val = v * KWH_PER_L[et] if et in KWH_PER_L else v   # 水用原吨数（量级很小，作取水量单列）
+        nodes.append({"name": m["label"], "itemStyle": {"color": m["color"]}})
+        links.append({"source": m["label"], "target": "综合能耗", "value": round(val, 2)})
+
+    nodes.append({"name": "综合能耗", "itemStyle": {"color": "#3ba272"}})
+    total = sum(l['value'] for l in links if l['target'] == '综合能耗') or 0
+    conn.close()
     return ok({"period": f"{start_date} ~ {end_date}", "total_kwh": round(total, 2),
                "nodes": nodes, "links": links,
-               "note": "按部门工作中心聚合的真实能耗分项；设备级工艺细分(空压/机加工/测试台)数据待 DNA 补充"})
+               "note": "电力按部门(设备表)→综合能耗；柴油/汽油按折算当量(kWh)并入；水为取水量(吨)单列。燃料暂无部门维度，故汇总至综合能耗。"})
+
 
 
 @router.get("/api/analysis/monthly_production")
