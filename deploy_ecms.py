@@ -173,8 +173,15 @@ def main():
 
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(HOST, username=USER, key_filename=KEY, timeout=20,
-                look_for_keys=False, allow_agent=False)
+    # 显式用 Ed25519 解析器：key_filename 会让 paramiko 依次尝试 RSA/ECDSA 解析，
+    # 在 Windows 上对 ~/.ssh/id_ed25519 会抛 PermissionError（errno 13）。
+    try:
+        pkey = paramiko.Ed25519Key.from_private_key_file(KEY)
+        ssh.connect(HOST, username=USER, pkey=pkey, timeout=20,
+                    look_for_keys=False, allow_agent=False)
+    except Exception:
+        ssh.connect(HOST, username=USER, key_filename=KEY, timeout=20,
+                    look_for_keys=False, allow_agent=False)
 
     rc, out, err = sh(ssh, "systemctl is-active %s" % svc)
     print("服务当前状态 : %s" % out.strip())
