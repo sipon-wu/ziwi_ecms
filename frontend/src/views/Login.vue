@@ -34,8 +34,8 @@ import { useBrandStore } from '../store/brand'
 
 const router = useRouter()
 const brand = useBrandStore()
-const username = ref('admin')
-const password = ref('admin123')
+const username = ref('')
+const password = ref('')
 const error = ref('')
 const loading = ref(false)
 

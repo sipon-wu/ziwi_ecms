@@ -78,24 +78,29 @@ function fmtDate(d) {
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')
 }
 const today = new Date()
-const minDate = ref(fmtDate(new Date(today.getTime()-30*86400000)))
+const minDate = ref(fmtDate(new Date(today.getTime()-365*86400000)))
 const maxDate = ref(fmtDate(today))
 const refDate = ref(fmtDate(today))
 const date = ref(fmtDate(today))
 const trendChart = ref(null)
 const rankChart = ref(null)
 let trendIns = null, rankIns = null
+let anchorLoaded = false   // 数据锚点只取一次，否则每次切日期都被覆盖回“今天”
 
 async function load() {
-  try {
-    const rd = await store.fetchJSONRaw('/api/dashboard/reference_date')
-    if (rd?.date) {
-      refDate.value = rd.date
-      date.value = rd.date
-      maxDate.value = rd.date
-      minDate.value = fmtDate(new Date(rd.date + 'T00:00:00').getTime() - 30 * 86400000)
-    }
-  } catch {}
+  if (!anchorLoaded) {
+    try {
+      const rd = await store.fetchJSONRaw('/api/dashboard/reference_date')
+      if (rd?.date) {
+        refDate.value = rd.date
+        date.value = rd.date
+        maxDate.value = rd.date
+        // 可回溯一年；原先锁在锚点前 30 天，等于看不了历史
+        minDate.value = fmtDate(new Date(rd.date + 'T00:00:00').getTime() - 365 * 86400000)
+      }
+    } catch {}
+    anchorLoaded = true
+  }
   await store.initDashboard(date.value)
   await store.fetchRealtime()
   nextTick(() => { renderTrend(); renderRank() })
