@@ -26,6 +26,8 @@
 import argparse, json, random, os, sys
 from datetime import datetime, timedelta
 
+from factory_calendar import daily_kwh, month_summary, describe
+
 random.seed(42)
 
 # ====== 能源类型定义 ======
@@ -123,10 +125,10 @@ def decompose_month(total, energy_type, month, is_new_data=True):
     daily_values = []
     for day in range(1, days_in_month + 1):
         dt = datetime(year, month_num, day)
-        wd = dt.weekday()
-        # 工作日权重1.0，周末权重0.5
-        factor = 1.0 if wd < 5 else 0.5
-        daily_values.append(factor)
+        # 权重来自工厂日历（2026-10-21 改）：
+        #   生产日 = 基础负荷+生产负荷，休息日 = 仅基础负荷，均已乘季节系数
+        # 旧版写死「工作日 1.0 / 周末 0.5」且不认法定假期，导致分母虚大、与日历脱节
+        daily_values.append(daily_kwh(dt.date()))
 
     # 归一化
     total_factor = sum(daily_values)
@@ -389,19 +391,30 @@ if __name__ == "__main__":
     print('知微能碳 — 数据模拟更新引擎 v2')
     print('=' * 50)
     
-    # auto 模式判断
+    # auto 模式判断（2026-10-21 改）
+    # 旧逻辑：取「上月 daily_energy 总量」原样照搬 → 9月抄8月、10月抄9月，
+    #         产量从 420→217→96 台而电量恒为 67,554，完全不随生产变动。
+    # 新逻辑：电力总量由工厂日历逐日推算（生产日/放假日 × 季节），其他能源按电力比例缩放。
     if args.mode == 'auto':
-        has_new = check_data_source()
-        if has_new:
-            print('📋 检测到新数据源 → 采用最新数据')
-            # 自动获取上月数据
-            last_data = get_last_month_data(args.month)
-            if last_data:
-                for etype, data in last_data.items():
-                    setattr(args, etype, data['total'])
-        else:
-            print('📋 无新数据 → 使用上月数据+随机偏移')
-            args.mode = 'new'  # 先按new走，但没有数据
+        y, m = int(args.month[:4]), int(args.month[5:7])
+        s = month_summary(y, m)
+        print('📋 按工厂日历推算  口径=%s' % describe())
+        print('   生产 %d 天 × %.0f + 放假 %d 天 × %.0f = %.0f kWh'
+              % (len(s['work_days']), s['per_work'],
+                 len(s['rest_days']), s['per_rest'], s['total_kwh']))
+        args.electricity = s['total_kwh']
+
+        last_data = get_last_month_data(args.month)
+        if last_data:
+            prev_elec = (last_data.get('electricity') or {}).get('total') or 0
+            ratio = (s['total_kwh'] / prev_elec) if prev_elec else 1.0
+            print('   其他能源按电力比例缩放 ×%.3f（上月电力 %.0f）' % (ratio, prev_elec))
+            for etype, data in last_data.items():
+                if etype == 'electricity':
+                    continue
+                if getattr(args, etype, None) in (None, 0):
+                    setattr(args, etype, round((data.get('total') or 0) * ratio, 2))
+        args.mode = 'new'
     
     run_simulation(args)
     print('=' * 50)

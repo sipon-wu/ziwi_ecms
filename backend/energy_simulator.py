@@ -4,9 +4,13 @@
 """
 import sqlite3, os, random, numpy as np, json
 from datetime import datetime, timedelta
+from defaults import ELECTRICITY_FACTOR
+from config import SQLITE_PATH
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "energy_data.db")
-CARBON_FACTOR = 0.5566  # kgCO2/kWh
+# 跟随 config.SQLITE_PATH（支持按实例用环境变量指向不同库；
+# 此前硬编码 backend/energy_data.db，导致多租户下无法为新实例建表）
+DB_PATH = SQLITE_PATH
+CARBON_FACTOR = ELECTRICITY_FACTOR  # kgCO2/kWh（唯一出口 defaults.py）
 
 DEVICE_GROUPS = [
     {"name": "双螺杆空压机组", "type": "动力设备", "count": 2, "rated_kw": 132, "ratio_pct": 28, "location": "1号厂房A区"},
@@ -34,8 +38,9 @@ ALARM_RULES = [
 ]
 
 
-def init_database():
-    conn = sqlite3.connect(DB_PATH)
+def init_database(db_path=None):
+    """纯建表（不写任何业务数据）。db_path 为空时用 config.SQLITE_PATH。"""
+    conn = sqlite3.connect(db_path or DB_PATH)
     c = conn.cursor()
 
     # ---- 基础表 ----
@@ -106,7 +111,9 @@ def init_database():
 
     # 索引
     c.execute('CREATE INDEX IF NOT EXISTS idx_energy_ts ON energy_records(timestamp)')
-    c.execute('CREATE INDEX IF NOT EXISTS idx_device_ts ON device_energy(timestamp)')
+    # device_energy 时间轴覆盖索引：把 energy_kwh 也放进索引，
+    # 按时间区间 SUM(energy_kwh) 可走纯索引扫描免回表（idx_device_ts 的上级替代，勿再建窄索引）
+    c.execute('CREATE INDEX IF NOT EXISTS idx_device_ts_kwh ON device_energy(timestamp, energy_kwh)')
     c.execute('CREATE INDEX IF NOT EXISTS idx_alarms_ts ON alarms(created_at)')
     c.execute('CREATE INDEX IF NOT EXISTS idx_logs_ts ON operation_logs(created_at)')
 
@@ -303,9 +310,14 @@ def append_realtime():
             max_dt = datetime.now() - timedelta(days=7)
 
     now = datetime.now()
-    # 目标结束时刻：取“今天23:55”与“当前时刻”中较晚者，保证最后一日完整 + 延伸到现在
-    day_end = now.replace(hour=23, minute=55, second=0, microsecond=0)
-    target_end = max(now, day_end)
+    # 目标结束时刻 = 当前时刻（只补到"现在"，绝不预生成未来）。
+    # 旧实现取 max(now, 今天23:55)，后果：0 点刚过就把「当天整日 288 点」全部写进 energy_records，
+    # 与 daily_refresh 每天 0 点写整天正面撞车 ⇒ 同刻重复写入（每天 576 行）
+    # + 288 条 total_energy_kwh=0 的空行；而 daily_refresh 的 existing>0 检查看到已被写入
+    # 就直接跳过，于是坏数据每天固化、无法自愈（demo 2026-09-01 起实测症状）。
+    # 改为只补到当前时刻后，0 点时 max_dt(设备明细已到当天 17:00) > now，本函数直接跳过，
+    # energy_records 的当日口径唯一由 daily_refresh 按 daily_energy 决定。
+    target_end = now
     if max_dt >= target_end:
         print("✅ 续写模式：数据已延伸到当前之后，无需补充")
         conn.close()
@@ -396,7 +408,7 @@ def append_realtime():
 
     # 模拟器私有表：若为空则补默认（不删已有真实/历史数据）
     if not c.execute('SELECT 1 FROM emission_factors').fetchone():
-        c.execute('INSERT INTO emission_factors (factor_type, value, effective_year) VALUES (?,?,?)', ('electricity', 0.5566, 2026))
+        c.execute('INSERT INTO emission_factors (factor_type, value, effective_year) VALUES (?,?,?)', ('electricity', ELECTRICITY_FACTOR, 2026))
     if not c.execute('SELECT 1 FROM carbon_quotas').fetchone():
         c.execute('INSERT INTO carbon_quotas (year, total_quota_ton, used_ton, org_id) VALUES (?,?,?,?)', (2026, 2200, 980, 1))
         c.execute('INSERT INTO carbon_quotas (year, total_quota_ton, used_ton, org_id) VALUES (?,?,?,?)', (2026, 1800, 820, 2))
@@ -466,7 +478,7 @@ def populate_database(energy_records, device_records, prod_records, alarms):
     # 系统配置（仅补充缺省键，保留已有配置如品牌/ICP 等，避免重跑抹掉品牌）
     configs = [
         ('peak_start', '08:00', '峰时开始'), ('peak_end', '20:00', '峰时结束'),
-        ('emission_factor', '0.5566', '电网排放因子 kgCO2/kWh'),
+        ('emission_factor', str(ELECTRICITY_FACTOR), '电网排放因子 kgCO2/kWh'),
         ('carbon_budget_monthly', '180', '月度碳预算 吨'), ('refresh_interval', '10', '实时刷新间隔 秒'),
         ('page_size', '20', '默认分页大小'), ('alarm_retention_days', '90', '告警保留天数'),
     ]
@@ -476,7 +488,7 @@ def populate_database(energy_records, device_records, prod_records, alarms):
     # 操作日志：留空，不预置任何假演示日志（真实日志由用户操作产生）
 
     # 排放因子
-    c.execute('INSERT INTO emission_factors (factor_type,value,effective_year) VALUES (?,?,?)', ('electricity', 0.5566, 2026))
+    c.execute('INSERT INTO emission_factors (factor_type,value,effective_year) VALUES (?,?,?)', ('electricity', ELECTRICITY_FACTOR, 2026))
 
     # 碳配额
     c.execute('INSERT INTO carbon_quotas (year,total_quota_ton,used_ton,org_id) VALUES (?,?,?,?)', (2026, 2200, 980, 1))

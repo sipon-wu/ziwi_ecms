@@ -2,7 +2,10 @@
 import json
 from fastapi import APIRouter, Query, Depends
 from db import get_db, ok
+# 排放因子与能源类型表统一从 defaults.py 取（此前本文件重复硬编码，与 db.py 形成双源）
+from defaults import CF, ENERGY_TYPES
 from auth import require_perm, require_perm_user, write_op_log
+from timeutil import span_bounds, day_lo, day_hi, month_bounds
 from datetime import datetime, timedelta
 
 NOW = lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -70,7 +73,48 @@ T = datetime.now()
 D7 = (T - timedelta(days=7)).strftime("%Y-%m-%d")
 D1 = (T - timedelta(days=1)).strftime("%Y-%m-%d")
 TM = T.strftime("%Y-%m")
-CF = 0.5566
+
+# 范围划分：范围1=柴油/汽油/水，范围2=电力，范围3 当前无数据
+SCOPE_TYPES = {'1': ['diesel', 'gasoline', 'water'], '2': ['electricity'], '3': []}
+ALL_ENERGY_TYPES = {'electricity', 'diesel', 'gasoline', 'water'}
+
+
+def _energy_co2(c, start, end, wanted=None):
+    """按能源类型汇总碳排放（kgCO2）—— 碳核算与碳预算的**唯一取数函数**。
+
+    口径：`daily_energy` 各类型活动量 × `defaults.ENERGY_TYPES` 对应因子，
+    区间为左闭右开 [start, end)。此前 carbon_budget 单独读 `energy_records` 只算电，
+    与 carbon_accounting 的全能源口径打架（dna 差 16%、demo 差 5 倍），故合并到此处。
+
+    返回 (total_co2_kg, breakdown, db_vals)；total 为逐项 round(2) 后的和，
+    与历史 `sum(e['co2_kg'])` 行为逐分一致。
+    """
+    if wanted is None:
+        wanted = ALL_ENERGY_TYPES
+    rows = c.execute(
+        "SELECT energy_type, SUM(value) AS total FROM daily_energy "
+        "WHERE date>=? AND date<? GROUP BY energy_type", (start, end)).fetchall()
+    db_vals = {r["energy_type"]: (r["total"] or 0) for r in rows}
+
+    total_co2 = 0.0
+    breakdown = []
+    for etype, label, unit, factor in ENERGY_TYPES:
+        if etype not in wanted:
+            continue
+        val = db_vals.get(etype, 0)
+        co2 = round(val * factor, 2) if factor else 0
+        total_co2 += co2
+        breakdown.append({"type": etype, "source": label, "value": round(val, 2),
+                          "unit": unit, "factor": factor, "co2_kg": co2})
+    return round(total_co2, 2), breakdown, db_vals
+
+
+def _scope_types(scope):
+    """把 "1,2,3" 解析成能源类型集合；未匹配到时回退全部可用类型。"""
+    wanted = set()
+    for s in str(scope).replace(' ', '').split(','):
+        wanted |= set(SCOPE_TYPES.get(s, []))
+    return wanted or set(ALL_ENERGY_TYPES)
 
 
 @router.get("/api/carbon/accounting")
@@ -78,41 +122,14 @@ def carbon_accounting(start_date: str = Query(default=D7), end_date: str = Query
     conn = get_db(); c = conn.cursor()
     # 统一以 daily_energy 分项(各能源类型×排放因子)为唯一口径，headline 与分项保持一致
     # scope 生效：范围1=柴油/汽油/水, 范围2=电力, 范围3 当前无数据
-    scope_map = {'1': ['diesel', 'gasoline', 'water'], '2': ['electricity'], '3': []}
-    wanted = set()
-    for s in str(scope).replace(' ', '').split(','):
-        wanted |= set(scope_map.get(s, []))
-    if not wanted:  # 未匹配到任何范围时回退展示全部可用类型
-        wanted = {'electricity', 'diesel', 'gasoline', 'water'}
-    rows = c.execute("""SELECT energy_type, SUM(value) as total FROM daily_energy
-        WHERE date>=? AND date<=? GROUP BY energy_type""",
-                     (start_date, end_date)).fetchall()
-    db_vals = {r['energy_type']: r['total'] or 0 for r in rows}
-
-    ALL_TYPES = [
-        ('electricity', '电力', 'kWh', 0.5566),
-        ('diesel', '柴油', 'L', 2.63),
-        ('gasoline', '汽油', 'L', 2.30),
-        ('natural_gas', '天然气', 'm³', 2.16),
-        ('water', '水', '吨', 0.298),
-        ('steam', '蒸汽', '吨', 276.0),
-        ('heat', '热力', 'GJ', 0),
-        ('coal', '煤炭', '吨', 2060.0),
-        ('lpg', 'LPG', 'kg', 1.76),
-        ('compressed_air', '压缩空气', 'm³', 0),
-    ]
-    energy_types = []
-    for etype, label, unit, factor in ALL_TYPES:
-        if etype not in wanted:
-            continue
-        val = db_vals.get(etype, 0)
-        co2 = val * factor if factor else 0
-        energy_types.append({
-            "source": label, "kwh": round(val, 2) if etype == 'electricity' else 0,
-            "value": round(val, 2), "unit": unit, "co2_kg": round(co2, 2), "ratio_pct": 0
-        })
+    wanted = _scope_types(scope)
+    break_co2, breakdown, db_vals = _energy_co2(
+        c, day_lo(start_date), day_hi(end_date), wanted)
     conn.close()
-    break_co2 = sum(e['co2_kg'] for e in energy_types)
+    energy_types = [{
+        "source": e["source"], "kwh": e["value"] if e["type"] == 'electricity' else 0,
+        "value": e["value"], "unit": e["unit"], "co2_kg": e["co2_kg"], "ratio_pct": 0,
+    } for e in breakdown]
     for e in energy_types:
         e['ratio_pct'] = round(e['co2_kg'] / break_co2 * 100, 1) if break_co2 else 0
     # headline 与分项一致（不再用总能耗×电力因子的双口径）
@@ -129,8 +146,8 @@ def product_footprint(product_model: str = Query(default="DV-15")):
     conn = get_db(); c = conn.cursor()
     # 取 production_data 中且在 energy_records 有对应能耗数据的最后一天（避免选到无能耗的日期导致单位碳足迹为 0）
     prod_date = c.execute("SELECT MAX(p.date) FROM production_data p WHERE p.date IN (SELECT date(timestamp) FROM energy_records)").fetchone()[0] or D1
-    total_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                          (prod_date + " 00:00:00", prod_date + " 23:55:00")).fetchone()[0] or 0
+    total_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<?",
+                          span_bounds(prod_date, prod_date)).fetchone()[0] or 0
     units = c.execute("SELECT units_produced FROM production_data WHERE date=?", (prod_date,)).fetchone()
     units = units[0] if units else 8
     per_unit_kwh = total_kwh / units if units else 0
@@ -188,16 +205,39 @@ def supply_chain_carbon():
 
 
 @router.get("/api/carbon/budget")
-def carbon_budget(month: str = Query(default=TM)):
+def carbon_budget(month: str = Query(default=None)):
+    """碳预算使用进度：所选月份**已排放**（全能源口径） vs 月预算额度。
+
+    口径要点：
+    1. 已用量走 `_energy_co2`（daily_energy 各能源类型 × 各自因子），
+       含柴油/汽油/水，与 `/api/carbon/accounting` 完全同源。旧实现只读 `energy_records`
+       算电力，dna 少算 16%、demo 少算 5 倍。
+    2. 区间按月左闭右开；但 daily_energy 会**预生成整月**（当前月含未来日期），
+       当前月的上界必须截到今天，否则把还没发生的 9 天算成"已排放"。
+    3. ⚠️ 历史坑：上界曾写死 f"{month}-28"，每月 29/30/31 日不计入
+       （31 天月漏 7.7%~13.3%，进度条被系统性低估、80% 警告线永不触发）。已用 month_bounds 修正。
+    """
     conn = get_db(); c = conn.cursor()
-    month_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                          (f"{month}-01 00:00:00", f"{month}-28 23:55:00")).fetchone()[0] or 0
-    month_co2 = round(month_kwh * CF / 1000, 2)
+    month = month or datetime.now().strftime("%Y-%m")  # 默认当月（模块级 TM 只在 import 时求值）
+    lo, hi = month_bounds(month)
+    # 左闭右开：date < today_hi 即含今天；当前月/未来月才需要截断
+    # 注意用实时 datetime.now()，模块级 T 只在 import 时求值，服务跨天不重启会过期
+    today_hi = day_hi(datetime.now().strftime("%Y-%m-%d"))
+    if hi > today_hi:
+        hi = today_hi
+    month_co2_kg, breakdown, _ = _energy_co2(c, lo, hi) if lo < hi else (0.0, [], {})
+    month_co2 = round(month_co2_kg / 1000, 2)
     budget = c.execute("SELECT config_value FROM system_config WHERE config_key='carbon_budget_monthly'").fetchone()
-    budget = round(float(budget[0])) if budget else 350
+    budget = round(float(budget[0])) if budget else 50  # 缺配置时的兜底，取真实排放量级（旧值 350 无依据）
     conn.close()
-    return ok({"month": month, "allocated_ton": budget, "used_ton": month_co2, "remaining_ton": round(budget - month_co2, 2),
-               "percent": round(month_co2 / budget * 100, 1), "warning": month_co2 / budget >= 0.8})
+    return ok({"month": month, "allocated_ton": budget, "used_ton": month_co2,
+               "remaining_ton": round(budget - month_co2, 2),
+               "percent": round(month_co2 / budget * 100, 1) if budget else 0,
+               "warning": (month_co2 / budget >= 0.8) if budget else False,
+               # 数据截至日（当月=今天；历史月=月末次日）与分项，便于核对口径
+               "counted_until": hi,
+               "used_breakdown": breakdown,
+               "scope_note": "已用量含电力/柴油/汽油/水，口径与碳排放核算一致"})
 
 
 @router.get("/api/carbon/audit_support")

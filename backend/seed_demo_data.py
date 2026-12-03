@@ -3,6 +3,7 @@
 """
 import sqlite3, os, random, json
 from datetime import datetime, timedelta
+from defaults import ENERGY_FACTOR, ELECTRICITY_FACTOR
 
 DB = os.path.join(os.path.dirname(__file__), "energy_data.db")
 TODAY = datetime.now().strftime('%Y-%m-%d')
@@ -140,12 +141,12 @@ print(f"  ✅ 报警数据: {count_al} 条")
 
 # ========== 排放因子扩展 ==========
 emission_factors_data = [
-    ('电力排放因子', 0.5566, '2026'),
-    ('天然气排放因子', 2.1600, '2026'),
-    ('蒸汽排放因子', 276.0, '2026'),
-    ('柴油排放因子', 2.6300, '2026'),
-    ('汽油排放因子', 2.3000, '2026'),
-    ('煤炭排放因子', 2060.0, '2026'),
+    ('电力排放因子', ENERGY_FACTOR['electricity'], '2026'),
+    ('天然气排放因子', ENERGY_FACTOR['natural_gas'], '2026'),
+    ('蒸汽排放因子', ENERGY_FACTOR['steam'], '2026'),
+    ('柴油排放因子', ENERGY_FACTOR['diesel'], '2026'),
+    ('汽油排放因子', ENERGY_FACTOR['gasoline'], '2026'),
+    ('煤炭排放因子', ENERGY_FACTOR['coal'], '2026'),
 ]
 c.execute("DELETE FROM emission_factors")
 for ef in emission_factors_data:
@@ -209,7 +210,8 @@ for code, name, contact, region in suppliers_demo:
         elec = round(random.uniform(80000, 180000), 2)
         gas = round(random.uniform(2000, 8000), 2)
         diesel = round(random.uniform(500, 5000), 2)
-        co2 = round(elec * 0.5566 + gas * 2.16 + diesel * 2.63, 2)
+        co2 = round(elec * ENERGY_FACTOR['electricity'] + gas * ENERGY_FACTOR['natural_gas']
+                    + diesel * ENERGY_FACTOR['diesel'], 2)
         intensity = co2 / units
         score = max(0, min(100, round(100 - intensity * 0.5, 1)))
         level = 'A' if score >= 80 else ('B' if score >= 60 else ('C' if score >= 40 else 'D'))
@@ -224,8 +226,9 @@ print(f"  ✅ 供应商: {len(suppliers_demo)} 家, 月度数据: {len(suppliers
 configs = [
     ('peak_start', '08:00', '峰时开始'),
     ('peak_end', '20:00', '峰时结束'),
-    ('emission_factor', '0.5566', '电网排放因子 kgCO2/kWh'),
-    ('carbon_budget_monthly', '180', '月度碳预算 吨'),
+    ('emission_factor', str(ELECTRICITY_FACTOR), '电网排放因子 kgCO2/kWh'),
+    # 月度碳预算(吨)：按真实排放量级标定，旧值 180 无业务依据（2026-10-22 拍板 demo=40）
+    ('carbon_budget_monthly', os.environ.get('ECMS_CARBON_BUDGET', '50'), '月度碳预算 吨'),
     ('refresh_interval', '10', '实时刷新间隔 秒'),
     ('page_size', '20', '默认分页大小'),
     ('alarm_retention_days', '90', '告警保留天数'),

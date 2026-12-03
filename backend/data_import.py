@@ -6,6 +6,7 @@ import os, json, sqlite3
 from datetime import datetime
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from defaults import ELECTRICITY_FACTOR, SUPPLIER_FACTORS
 
 DB = os.path.join(os.path.dirname(__file__), "energy_data.db")
 IMPORT_DIR = os.path.join(os.path.dirname(__file__), "import_data")
@@ -21,42 +22,56 @@ def db():
 # ========== 导入模板定义 ==========
 # 每个模板定义：表名、说明、字段列表(field_name, field_label, field_type, required, example)
 TEMPLATES = {
+    "devices": {
+        "title": "设备台账（主数据）",
+        "desc": "设备主数据。按「设备编码」幂等写入：已存在则更新，不存在则新增（不会清空原有设备）。"
+                "「使用部门」会自动创建同名工作中心（已存在则复用）。额定功率是能耗分摊的必需项，不能留空。",
+        "fields": [
+            ("device_code", "设备编码（唯一键）", "文本", True, "DEV-001"),
+            ("device_name", "设备名称", "文本", True, "双螺杆空压机组"),
+            ("dept", "使用部门/车间", "文本", False, "总装车间"),
+            ("rated_power", "额定功率(kW)", "数值", True, "88.5"),
+            ("utilization", "稼动率(0-1)", "数值", False, "0.65"),
+            ("device_type", "设备类型", "文本", False, "空压机"),
+            ("status", "状态", "选项(active/inactive/maintenance)", False, "active"),
+            ("notes", "备注", "文本", False, "2024年购入"),
+        ],
+    },
     "device_groups": {
-        "title": "耗能单元基础信息（生产单元→设备组→设备）",
-        "desc": "定义系统中的耗能单元三级层级：生产单元（车间/产线）→ 设备组 → 单个设备。当前处于生产单元级。",
+        "title": "耗能单元基础信息（按名称幂等）",
+        "desc": "定义耗能单元：生产单元（车间/产线）→ 设备组 → 单个设备。按「单元名称」幂等写入（重名则更新）。"
+                "⚠️ 层级靠「单元类型」字段表达，device_groups 表无父子关系字段，不支持树形嵌套。",
         "fields": [
             ("name", "单元名称", "文本", True, "A车间"),
             ("unit_type", "单元类型", "选项(production_unit/device_group/device)", True, "production_unit"),
-            ("parent_name", "上级单元名称（最顶层留空）", "文本", False, ""),
             ("rated_kw", "额定功率(kW)", "数值", False, "500.0"),
             ("location", "位置", "文本", False, "1号厂房"),
-            ("description", "描述", "文本", False, "空压车间"),
         ],
     },
     "production_data": {
         "title": "日产量数据",
-        "desc": "各日的产品产量和产值数据，用于计算单位产品能耗和单位产值能耗",
+        "desc": "各日的产品产量和产值数据，用于计算单位产品能耗和单位产值能耗。按「日期」幂等：同一天重复导入会覆盖。",
         "fields": [
             ("date", "日期", "日期(YYYY-MM-DD)", True, "2026-06-01"),
             ("units_produced", "产量(件)", "整数", True, "120"),
             ("daily_output_value", "产值(万元)", "数值", True, "36.5"),
-            ("source", "数据来源", "文本", False, "erp"),
         ],
     },
     "energy_records": {
         "title": "能耗时序数据",
-        "desc": "全厂能耗时序记录，建议5分钟一条记录，可批量导入历史数据",
+        "desc": "全厂能耗时序记录，建议5分钟一条记录，可批量导入历史数据。按「采集时间」幂等：同一时刻重复导入会覆盖。",
         "fields": [
             ("timestamp", "采集时间", "日期时间(YYYY-MM-DD HH:MM)", True, "2026-06-01 08:00"),
             ("total_energy_kwh", "累计电能(kWh)", "数值", True, "23456.7"),
             ("total_active_power_kw", "总有功功率(kW)", "数值", True, "320.5"),
             ("power_factor", "功率因数", "数值", False, "0.92"),
-            ("frequency_hz", "频率(Hz)", "数值", False, "50.02"),
         ],
+        "note": "表中设备分项功率(空压/机加工/CNC/测试台/辅助)与相电流电压可留空，导入时置空。",
     },
     "device_energy": {
         "title": "设备能耗数据",
-        "desc": "各设备/设备组的实时功率和能耗数据，可按时间批量导入",
+        "desc": "各设备/设备组的实时功率和能耗数据，可按时间批量导入。按「采集时间 + 设备名称」幂等，"
+                "并自动回填 device_id（使设备维度查询走索引）。",
         "fields": [
             ("timestamp", "采集时间", "日期时间(YYYY-MM-DD HH:MM)", True, "2026-06-01 08:00"),
             ("device_name", "设备名称", "文本", True, "双螺杆空压机组"),
@@ -69,7 +84,7 @@ TEMPLATES = {
     },
     "alarm_rules": {
         "title": "报警规则",
-        "desc": "配置各设备组的监控报警规则，支持功率/电流/功率因数等指标",
+        "desc": "配置各设备组的监控报警规则，支持功率/电流/功率因数等指标。按「设备组 + 监控指标」幂等。",
         "fields": [
             ("device_group", "设备组", "文本", True, "双螺杆空压机组"),
             ("metric", "监控指标", "文本", True, "功率"),
@@ -82,18 +97,19 @@ TEMPLATES = {
     },
     "suppliers": {
         "title": "供应商基础信息",
-        "desc": "供应商清单管理，由系统管理员导入。碳评分和等级由系统根据提交数据自动计算。",
+        "desc": "供应商清单管理，由系统管理员导入。碳评分和等级由系统根据提交数据自动计算。"
+                "按「供应商编码」幂等：已存在则更新名称/联系人/邮箱，不会重复创建，也不会重置供应商门户账号口令。",
         "fields": [
             ("supplier_name", "供应商名称", "文本", True, "上海XX钢材有限公司"),
             ("supplier_code", "供应商编码", "文本", True, "SHTEEL001"),
             ("contact_person", "联系人", "文本", False, "张三"),
             ("contact_email", "联系邮箱", "文本", False, "zhang@steel.com"),
-            ("region", "地区", "文本", False, "华东"),
         ],
     },
     "supplier_monthly_data": {
         "title": "供应商月度能碳数据",
-        "desc": "供应商按月提交的原始能耗统计数据。系统自动计算碳排放量和碳评分，供应商只需填写各能源消耗量。",
+        "desc": "供应商按月提交的原始能耗统计数据。系统自动计算碳排放量和碳评分，供应商只需填写各能源消耗量。"
+                "按「供应商编码 + 报告月份」幂等（该组合在库中是唯一键）。",
         "fields": [
             ("supplier_code", "供应商编码", "文本", True, "SHTEEL001"),
             ("report_month", "报告月份", "日期(YYYY-MM)", True, "2026-06"),
@@ -111,7 +127,7 @@ TEMPLATES = {
     },
     "carbon_trade_prices": {
         "title": "碳交易价格趋势",
-        "desc": "替换当前硬编码的碳价走势图数据，支持按日期导入价格",
+        "desc": "替换当前硬编码的碳价走势图数据，支持按日期导入价格。按「日期」幂等。",
         "fields": [
             ("date", "日期", "日期(YYYY-MM-DD)", True, "2026-06-01"),
             ("price", "价格(元/吨)", "数值", True, "58.5"),
@@ -120,7 +136,7 @@ TEMPLATES = {
     },
     "ccer_projects": {
         "title": "CCER项目",
-        "desc": "替换当前硬编码的CCER项目列表，支持导入碳减排项目",
+        "desc": "替换当前硬编码的CCER项目列表，支持导入碳减排项目。按「项目名称」幂等。",
         "fields": [
             ("name", "项目名称", "文本", True, "德耐尔光伏屋顶项目"),
             ("type", "项目类型", "选项(可再生能源/节能增效/碳汇)", True, "可再生能源"),
@@ -131,19 +147,21 @@ TEMPLATES = {
     },
     "emission_factors": {
         "title": "碳排放因子",
-        "desc": "配置各排放源的碳排放因子，用于碳排放核算（替换全局CF值）",
+        "desc": "配置各排放源的碳排放因子，用于碳排放核算（替换全局CF值）。按「因子名称」幂等："
+                "重名会覆盖旧值，不会留下多份同名因子。",
         "fields": [
             ("factor_name", "因子名称", "文本", True, "电力排放因子"),
-            ("value", "因子值(kgCO₂/kWh)", "数值", True, "0.5566"),
-            ("source", "来源/引用标准", "文本", False, "生态环境部2024年数据"),
-            ("effective_year", "生效日期", "文本", False, "2026"),
+            ("value", "因子值(kgCO₂/kWh)", "数值", True, str(ELECTRICITY_FACTOR)),
+            ("effective_year", "生效年份", "整数", False, "2026"),
         ],
     },
     "carbon_quotas": {
         "title": "碳配额",
-        "desc": "各组织的年度碳配额和已使用量",
+        "desc": "各组织的年度碳配额和已使用量。按「组织 + 年份」幂等：重复导入同一组织同一年份会覆盖，不会新增。"
+                "组织用「组织名称」指定即可（系统自动反查 ID），不必手填看不到的 org_id。",
         "fields": [
-            ("org_id", "组织ID", "整数", True, "1"),
+            ("org_name", "组织名称（优先，须与「组织架构」中的名称一致）", "文本", False, "德耐尔集团"),
+            ("org_id", "组织ID（填了组织名称则本列可留空）", "整数", False, "1"),
             ("year", "年份", "整数(YYYY)", True, "2026"),
             ("total_quota_ton", "总配额(吨)", "数值", True, "15000"),
             ("used_ton", "已用(吨)", "数值", True, "8200"),
@@ -151,7 +169,7 @@ TEMPLATES = {
     },
     "optimization_tasks": {
         "title": "优化任务",
-        "desc": "能效优化任务管理，导入后可在优化任务页面查看",
+        "desc": "能效优化任务管理，导入后可在优化任务页面查看。按「任务名称」幂等。",
         "fields": [
             ("title", "任务名称", "文本", True, "空压机变频改造"),
             ("device_group", "设备组", "文本", True, "双螺杆空压机组"),
@@ -161,7 +179,8 @@ TEMPLATES = {
     },
     "org_structure": {
         "title": "组织架构",
-        "desc": "企业组织架构树，支持多级组织",
+        "desc": "企业组织架构树，支持多级组织（用「上级组织名称」表达层级）。按「组织名称」幂等："
+                "已存在则更新，不会清空整表；父节点可以是库中已有的，也可以是本次文件里后出现的行。",
         "fields": [
             ("name", "组织名称", "文本", True, "德耐尔集团"),
             ("parent_name", "上级组织名称（根节点留空）", "文本", False, ""),
@@ -170,7 +189,7 @@ TEMPLATES = {
     },
     "energy_flow_config": {
         "title": "能流分析配置",
-        "desc": "替换当前硬编码的能流桑基图流向分配系数，可自定义各设备组的能耗流向比例",
+        "desc": "替换硬编码的能流桑基图流向分配系数。按「流入节点+流出节点」幂等写入（比例请填数字，如 28 表示 28%）",
         "fields": [
             ("from_node", "流入节点", "文本", True, "购入电力"),
             ("to_node", "流出节点", "文本", True, "空压机组"),
@@ -179,7 +198,8 @@ TEMPLATES = {
     },
     "data_sources": {
         "title": "数据源配置",
-        "desc": "管理系统中的所有数据采集来源，包括Excel、MQTT、HTTP、ERP等。导入后可在数据源管理页面查看配置",
+        "desc": "管理系统中的所有数据采集来源，包括Excel、MQTT、HTTP、ERP等。导入后可在数据源管理页面查看配置。"
+                "按「数据源名称」幂等。",
         "fields": [
             ("source_name", "数据源名称", "文本", True, "1号电表"),
             ("source_type", "数据源类型", "选项(excel/mqtt/http/erp)", True, "excel"),
@@ -188,25 +208,15 @@ TEMPLATES = {
             ("remark", "备注", "文本", False, "A车间总进线电表"),
         ],
     },
-    "import_logs": {
-        "title": "导入记录",
-        "desc": "记录所有数据导入操作的历史，可手动补录导入记录用于审计",
-        "fields": [
-            ("table_name", "目标表名", "文本", True, "energy_records"),
-            ("file_name", "文件名", "文本", True, "2026-06-07_能耗数据.xlsx"),
-            ("records_imported", "导入记录数", "整数", True, "288"),
-            ("status", "导入状态", "选项(success/partial/failed)", True, "success"),
-            ("error_message", "错误信息", "文本", False, ""),
-            ("imported_by", "导入人", "文本", False, "管理员"),
-        ],
-    },
+    # 注：import_logs 已从可导入清单中移除（2026-10-15）——它是系统自动写入的审计表，
+    # 手工导入等于伪造审计记录。页面仍可通过「导入记录」区域读取，但不再作为导入目标。
 }
 
 TABLE_ORDER = [
-    "device_groups", "org_structure", "production_data", "emission_factors", "carbon_quotas",
+    "devices", "device_groups", "org_structure", "production_data", "emission_factors", "carbon_quotas",
     "alarm_rules", "optimization_tasks",
     "suppliers", "supplier_monthly_data", "carbon_trade_prices", "ccer_projects", "energy_flow_config",
-    "data_sources", "import_logs",
+    "data_sources",
     "energy_records", "device_energy",
 ]
 
@@ -304,12 +314,15 @@ def parse_and_validate(ws, table_name):
             row_empty = False
             val = str(cell_val).strip()
             # 类型转换
-            if field_type == "数值":
+            # 注意：字段类型可能是 "数值" / "数值(0-100)" / "整数" / "整数(1/0)"，用前缀判断
+            if field_type.startswith("数值"):
+                # 容错：Excel 里常见 "28%" / "1,234.5" 写法
+                v = val.replace(",", "").rstrip("%").strip()
                 try:
-                    record[field_name] = float(val)
+                    record[field_name] = float(v)
                 except ValueError:
                     errors.append(f"第{row_idx}行「{field_name}」应为数值，得到'{val}'")
-            elif field_type == "整数":
+            elif field_type.startswith("整数"):
                 try:
                     record[field_name] = int(float(val))
                 except ValueError:
@@ -325,46 +338,150 @@ def parse_and_validate(ws, table_name):
     return records, errors
 
 
-def import_device_groups(records):
-    """耗能单元导入（支持三级层级：生产单元→设备组→设备）"""
+def _ensure_column(c, table, col, decl):
+    """按需加列：已存在则跳过。用于跨实例表结构不一致时兜底（dna 与本地/新租户的 devices 列数不同）。"""
+    try:
+        c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        return True
+    except sqlite3.OperationalError:
+        return False  # 列已存在
+
+
+def _resolve_work_center(c, dept):
+    """按部门/车间名取工作中心 id，不存在则新建（code 有唯一约束，冲突时自动加后缀）。"""
+    if not dept:
+        return None
+    row = c.execute("SELECT id FROM work_centers WHERE name=?", (dept,)).fetchone()
+    if row:
+        return row["id"]
+    base = f"WC-{dept}"
+    code, i = base, 1
+    while c.execute("SELECT id FROM work_centers WHERE code=?", (code,)).fetchone():
+        i += 1
+        code = f"{base}-{i}"
+    c.execute("INSERT INTO work_centers (code, name, level) VALUES (?,?,1)", (code, dept))
+    return c.lastrowid
+
+
+def import_devices(records):
+    """设备台账（主数据）— 按 device_code 幂等 upsert。
+    与 import_devices.py 脚本的区别：
+      1. 不做 DELETE 清空，只更新/新增（重复导入不会翻倍，也不会冲掉手工补录的设备）
+      2. 按「使用部门」自动创建/复用工作中心
+      3. 跨实例列差异（utilization 等）用 PRAGMA 探测，缺列则按需补
+    """
     conn = db(); c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS devices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_code VARCHAR(50) UNIQUE NOT NULL,
+        device_name VARCHAR(200) NOT NULL,
+        work_center_id INTEGER, rated_power REAL, device_type VARCHAR(100),
+        tags TEXT, status VARCHAR(20) DEFAULT 'active', notes TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    # 兜底补列（dna 已有 utilization；本地/新租户可能没有）
+    _ensure_column(c, "devices", "utilization", "REAL")
+    conn.commit()
+
+    cols = {r[1] for r in c.execute("PRAGMA table_info(devices)")}
+    wc_cache = {}
     count = 0
-    # 先清空重建（树形结构需要整体刷新）
-    c.execute("DELETE FROM device_groups")
-    name_cache = {}  # name → id
-    # 先导入第一遍（建立所有节点）
-    level_order = {"production_unit": 1, "device_group": 2, "device": 3}
-    for r in sorted(records, key=lambda x: level_order.get(x.get("unit_type", "production_unit"), 1)):
-        parent_id = None
-        if r.get("parent_name") and r["parent_name"] in name_cache:
-            parent_id = name_cache[r["parent_name"]]
-        unit_type = r.get("unit_type", "production_unit")
-        level = level_order.get(unit_type, 1)
-        c.execute("INSERT INTO device_groups (name, type, rated_kw, location, count) VALUES (?,?,?,?,?)",
-                  (r["name"], unit_type, r.get("rated_kw", 0) or 0,
-                   r.get("location", ""), 1))
-        new_id = c.lastrowid
-        name_cache[r["name"]] = new_id
+    for r in records:
+        code = (r.get("device_code") or "").strip()
+        if not code:
+            continue
+        dept = (r.get("dept") or "").strip()
+        if dept and dept not in wc_cache:
+            wc_cache[dept] = _resolve_work_center(c, dept)
+        wc_id = wc_cache.get(dept)
+
+        row = c.execute("SELECT id FROM devices WHERE device_code=?", (code,)).fetchone()
+        if row:  # 已存在 → 更新
+            sets = ["device_name=?", "rated_power=?"]
+            vals = [r.get("device_name"), r.get("rated_power")]
+            if wc_id is not None and "work_center_id" in cols:
+                sets.append("work_center_id=?"); vals.append(wc_id)
+            if "device_type" in cols:
+                sets.append("device_type=?"); vals.append(r.get("device_type"))
+            if "status" in cols and r.get("status"):
+                sets.append("status=?"); vals.append(r.get("status"))
+            if "notes" in cols:
+                sets.append("notes=?"); vals.append(r.get("notes"))
+            if "utilization" in cols and r.get("utilization") is not None:
+                sets.append("utilization=?"); vals.append(r.get("utilization"))
+            vals.append(code)
+            c.execute(f"UPDATE devices SET {','.join(sets)} WHERE device_code=?", vals)
+        else:  # 新增
+            ins_cols = ["device_code", "device_name", "rated_power"]
+            ins_vals = [code, r.get("device_name"), r.get("rated_power")]
+            if wc_id is not None and "work_center_id" in cols:
+                ins_cols.append("work_center_id"); ins_vals.append(wc_id)
+            if "device_type" in cols:
+                ins_cols.append("device_type"); ins_vals.append(r.get("device_type"))
+            if "tags" in cols:
+                ins_cols.append("tags")
+                ins_vals.append(json.dumps([r["device_type"]], ensure_ascii=False) if r.get("device_type") else None)
+            if "status" in cols:
+                ins_cols.append("status"); ins_vals.append(r.get("status") or "active")
+            if "notes" in cols:
+                ins_cols.append("notes"); ins_vals.append(r.get("notes"))
+            if "utilization" in cols:
+                ins_cols.append("utilization"); ins_vals.append(r.get("utilization"))
+            c.execute(f"INSERT INTO devices ({','.join(ins_cols)}) VALUES ({','.join(['?'] * len(ins_cols))})", ins_vals)
+        count += 1
+    conn.commit(); conn.close()
+    return count
+
+
+def import_device_groups(records):
+    """耗能单元导入（按名称幂等 upsert，不再整体清空）"""
+    conn = db(); c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS device_groups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, type TEXT NOT NULL,
+        count INTEGER DEFAULT 1, rated_kw REAL, ratio_pct REAL, location TEXT)""")
+    conn.commit()
+    count = 0
+    for r in records:
+        name = (r.get("name") or "").strip()
+        if not name:
+            continue
+        unit_type = r.get("unit_type") or "production_unit"
+        rated = r.get("rated_kw") or 0
+        loc = r.get("location") or ""
+        row = c.execute("SELECT id FROM device_groups WHERE name=?", (name,)).fetchone()
+        if row:
+            c.execute("UPDATE device_groups SET type=?, rated_kw=?, location=? WHERE id=?",
+                      (unit_type, rated, loc, row["id"]))
+        else:
+            c.execute("INSERT INTO device_groups (name, type, rated_kw, location, count) VALUES (?,?,?,?,?)",
+                      (name, unit_type, rated, loc, 1))
         count += 1
     conn.commit(); conn.close()
     return count
 
 
 def import_production_data(records):
+    """日产量 — 按 date 幂等。date 上的索引非唯一，INSERT OR REPLACE 不会去重，故显式先删后插。"""
     conn = db(); c = conn.cursor()
     count = 0
     for r in records:
-        c.execute("INSERT OR REPLACE INTO production_data (date, units_produced, daily_output_value) VALUES (?,?,?)",
-                  (r["date"], r["units_produced"], r["daily_output_value"]))
-        count += c.rowcount
+        if not r.get("date"):
+            continue
+        c.execute("DELETE FROM production_data WHERE date=?", (r["date"],))
+        c.execute("INSERT INTO production_data (date, units_produced, daily_output_value) VALUES (?,?,?)",
+                  (r["date"], r.get("units_produced"), r.get("daily_output_value")))
+        count += 1
     conn.commit(); conn.close()
     return count
 
 
 def import_energy_records(records):
+    """全厂能耗时序 — 按 timestamp 幂等（避免重复导入导致同一时刻多条记录）"""
     conn = db(); c = conn.cursor()
     count = 0
     for r in records:
+        if not r.get("timestamp"):
+            continue
+        c.execute("DELETE FROM energy_records WHERE timestamp=?", (r["timestamp"],))
         c.execute("INSERT INTO energy_records (timestamp, total_energy_kwh, total_active_power_kw, power_factor, compressor_power_kw, milling_power_kw, cnc_power_kw, testbench_power_kw, aux_power_kw, phase_current_a, phase_voltage_v) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                   (r["timestamp"], r.get("total_energy_kwh"), r.get("total_active_power_kw"),
                    r.get("power_factor"), r.get("compressor_power_kw"), r.get("milling_power_kw"),
@@ -376,21 +493,37 @@ def import_energy_records(records):
 
 
 def import_device_energy(records):
+    """设备能耗时序 — 按 (timestamp, device_name) 幂等；并按设备名回填 device_id，
+    使 idx_de_device_ts(device_id, timestamp) 能真正生效（此前 importer 从不填 device_id）。"""
     conn = db(); c = conn.cursor()
     count = 0
+    dev_cache = {}
     for r in records:
-        c.execute("INSERT INTO device_energy (timestamp, device_name, power_kw, energy_kwh, current_a, voltage_v, power_factor) VALUES (?,?,?,?,?,?,?)",
-                  (r["timestamp"], r["device_name"], r["power_kw"], r["energy_kwh"],
-                   r.get("current_a"), r.get("voltage_v"), r.get("power_factor")))
+        if not r.get("timestamp") or not r.get("device_name"):
+            continue
+        dn = r["device_name"]
+        if dn not in dev_cache:
+            # 先按设备名匹配，匹配不到再按设备编码匹配（Excel 里常拿编码当名称填）
+            row = c.execute("SELECT id FROM devices WHERE device_name=?", (dn,)).fetchone()
+            if not row:
+                row = c.execute("SELECT id FROM devices WHERE device_code=?", (dn,)).fetchone()
+            dev_cache[dn] = row["id"] if row else None
+        c.execute("DELETE FROM device_energy WHERE timestamp=? AND device_name=?", (r["timestamp"], dn))
+        c.execute("INSERT INTO device_energy (timestamp, device_name, power_kw, energy_kwh, current_a, voltage_v, power_factor, device_id) VALUES (?,?,?,?,?,?,?,?)",
+                  (r["timestamp"], dn, r.get("power_kw"), r.get("energy_kwh"),
+                   r.get("current_a"), r.get("voltage_v"), r.get("power_factor"), dev_cache[dn]))
         count += 1
     conn.commit(); conn.close()
     return count
 
 
 def import_alarm_rules(records):
+    """报警规则 — 按 (设备组, 监控指标) 幂等"""
     conn = db(); c = conn.cursor()
     count = 0
     for r in records:
+        c.execute("DELETE FROM alarm_rules WHERE device_group=? AND metric=?",
+                  (r.get("device_group"), r.get("metric")))
         c.execute("INSERT INTO alarm_rules (device_group, metric, threshold, operator, level, message, enabled) VALUES (?,?,?,?,?,?,?)",
                   (r["device_group"], r["metric"], r["threshold"], r.get("operator", "gt"),
                    r.get("level", "warning"), r.get("message", ""), r.get("enabled", 1)))
@@ -400,24 +533,43 @@ def import_alarm_rules(records):
 
 
 def import_suppliers(records):
-    """供应商基础信息 — 插入suppliers表并自动创建账号"""
-    from auth import hash_password
+    """供应商基础信息 — 按 supplier_code 幂等 upsert，并仅在新建时创建 portal 账号。
+
+    ⚠️ 此前用 INSERT OR IGNORE：供应商已存在时整行被静默丢弃，
+    用户改了联系人/邮箱重新导入**不生效**，且返回「导入 0 条」让人以为失败。现改为 upsert。
+    """
+    # 建 portal 账号需要 auth.hash_password；缺依赖时不应拖垮整个供应商导入，降级为只写主表
+    try:
+        from auth import hash_password
+    except Exception as e:
+        print(f"[import_suppliers] 无法加载口令哈希模块，本次不创建门户账号：{e}")
+        hash_password = None
     conn = db(); c = conn.cursor()
     c.execute("CREATE TABLE IF NOT EXISTS suppliers (id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_code VARCHAR(50) UNIQUE, supplier_name VARCHAR(200), contact_person VARCHAR(100), contact_email VARCHAR(200), contact_phone VARCHAR(50), carbon_score REAL DEFAULT 0, carbon_level VARCHAR(10), annual_co2_ton REAL DEFAULT 0, status VARCHAR(20) DEFAULT 'active', source VARCHAR(20) DEFAULT 'manual', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     c.execute("CREATE TABLE IF NOT EXISTS supplier_users (id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER, username VARCHAR(100) UNIQUE, password_hash VARCHAR(128), api_key VARCHAR(64), must_change_password INTEGER DEFAULT 1, is_active INTEGER DEFAULT 1, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     count = 0
     for r in records:
-        c.execute("INSERT OR IGNORE INTO suppliers (supplier_code, supplier_name, contact_person, contact_email) VALUES (?,?,?,?)",
-                  (r["supplier_code"], r.get("supplier_name"), r.get("contact_person"), r.get("contact_email")))
-        if c.rowcount > 0:
-            sid = c.lastrowid
-            # 创建账号
-            import random, string
-            chars = string.ascii_uppercase + string.ascii_lowercase + string.digits
-            pwd = "GP@" + ''.join(random.choice(string.ascii_uppercase) for _ in range(6)) + ''.join(random.choice(string.digits) for _ in range(2))
-            c.execute("INSERT INTO supplier_users (supplier_id, username, password_hash) VALUES (?,?,?)",
-                      (sid, f"sup_{sid}", hash_password(pwd)))
+        code = (r.get("supplier_code") or "").strip()
+        if not code:
+            continue
+        row = c.execute("SELECT id FROM suppliers WHERE supplier_code=?", (code,)).fetchone()
+        if row:
+            # 已存在 → 更新（不重建账号）
+            c.execute("UPDATE suppliers SET supplier_name=?, contact_person=?, contact_email=? WHERE id=?",
+                      (r.get("supplier_name"), r.get("contact_person"), r.get("contact_email"), row["id"]))
             count += 1
+            continue
+        c.execute("INSERT INTO suppliers (supplier_code, supplier_name, contact_person, contact_email) VALUES (?,?,?,?)",
+                  (code, r.get("supplier_name"), r.get("contact_person"), r.get("contact_email")))
+        # 仅新建供应商才创建 portal 账号（避免重复导入时反复重置口令）
+        if hash_password is None:
+            continue
+        sid = c.lastrowid
+        import random, string
+        chars = string.ascii_uppercase + string.ascii_lowercase + string.digits
+        pwd = "GP@" + ''.join(random.choice(string.ascii_uppercase) for _ in range(6)) + ''.join(random.choice(string.digits) for _ in range(2))
+        c.execute("INSERT INTO supplier_users (supplier_id, username, password_hash) VALUES (?,?,?)",
+                  (sid, f"sup_{sid}", hash_password(pwd)))
     conn.commit(); conn.close()
     return count
 
@@ -428,8 +580,12 @@ def import_carbon_trade_prices(records):
     c.execute("CREATE TABLE IF NOT EXISTS carbon_trade_prices (id INTEGER PRIMARY KEY AUTOINCREMENT, trade_date DATE, price REAL, volume INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     count = 0
     for r in records:
+        if not r.get("date"):
+            continue
+        # 按交易日幂等（表上无唯一约束，OR REPLACE 无效）
+        c.execute("DELETE FROM carbon_trade_prices WHERE trade_date=?", (r["date"],))
         c.execute("INSERT INTO carbon_trade_prices (trade_date, price, volume) VALUES (?,?,?)",
-                  (r.get("date"), r.get("price"), r.get("volume")))
+                  (r["date"], r.get("price"), r.get("volume")))
         count += 1
     conn.commit(); conn.close()
     return count
@@ -441,22 +597,29 @@ def import_ccer_projects(records):
     c.execute("CREATE TABLE IF NOT EXISTS ccer_projects (id INTEGER PRIMARY KEY AUTOINCREMENT, project_name VARCHAR(200), project_type VARCHAR(100), status VARCHAR(50), estimated_reduction REAL, progress INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     count = 0
     for r in records:
+        if not r.get("name"):
+            continue
+        # 按项目名称幂等
+        c.execute("DELETE FROM ccer_projects WHERE project_name=?", (r["name"],))
         c.execute("INSERT INTO ccer_projects (project_name, project_type, status, estimated_reduction, progress) VALUES (?,?,?,?,?)",
                   (r.get("name"), r.get("type"), r.get("status"), r.get("reduction"), r.get("progress")))
         count += 1
     conn.commit(); conn.close()
     return count
-    return len(records)
 
 
 def import_emission_factors(records):
-    """排放因子 — 插入emission_factors表"""
+    """排放因子 — 按因子名称幂等（表无唯一约束，重复导入会产生多份同名因子）"""
     conn = db(); c = conn.cursor()
     count = 0
     for r in records:
         try:
+            fname = r.get("factor_name") or r.get("factor_type")
+            if not fname:
+                continue
+            c.execute("DELETE FROM emission_factors WHERE factor_type=?", (fname,))
             c.execute("INSERT INTO emission_factors (factor_type, value, effective_year) VALUES (?,?,?)",
-                      (r.get("factor_name") or r.get("factor_type"), r.get("value"), r.get("effective_year") or 2026))
+                      (fname, r.get("value"), r.get("effective_year") or 2026))
             count += 1
         except Exception as e:
             print(f'  ⚠️ emission_factors插入失败: {e}')
@@ -465,20 +628,38 @@ def import_emission_factors(records):
 
 
 def import_carbon_quotas(records):
+    """碳配额 — 表上无唯一约束，INSERT OR REPLACE 不会去重，故按 (org_id, year) 显式先删后插。
+
+    org_id 用户在界面上看不到，故支持填「组织名称」：优先用 org_name 反查 org_structure.id，
+    查不到才退回 org_id 原值（可为 NULL）。
+    """
     conn = db(); c = conn.cursor()
     count = 0
     for r in records:
-        c.execute("INSERT OR REPLACE INTO carbon_quotas (org_id, year, total_quota_ton, used_ton) VALUES (?,?,?,?)",
-                  (r["org_id"], r["year"], r["total_quota_ton"], r["used_ton"]))
+        org_id = r.get("org_id")
+        org_name = (r.get("org_name") or "").strip()
+        if org_name:
+            try:
+                row = c.execute("SELECT id FROM org_structure WHERE name=?", (org_name,)).fetchone()
+                if row:
+                    org_id = row["id"]
+            except Exception:
+                pass  # 实例里可能还没有 org_structure 表，退回用 org_id
+        c.execute("DELETE FROM carbon_quotas WHERE org_id IS ? AND year=?", (org_id, r.get("year")))
+        c.execute("INSERT INTO carbon_quotas (org_id, year, total_quota_ton, used_ton) VALUES (?,?,?,?)",
+                  (org_id, r.get("year"), r.get("total_quota_ton"), r.get("used_ton")))
         count += 1
     conn.commit(); conn.close()
     return count
 
 
 def import_optimization_tasks(records):
+    """优化任务 — 按任务名称幂等（同一任务重复导入不新增）"""
     conn = db(); c = conn.cursor()
     count = 0
     for r in records:
+        if r.get("title"):
+            c.execute("DELETE FROM optimization_tasks WHERE title=?", (r["title"],))
         c.execute("INSERT INTO optimization_tasks (title, device_group, expected_saving_kwh, status) VALUES (?,?,?,?)",
                   (r["title"], r["device_group"], r["expected_saving_kwh"], r["status"]))
         count += 1
@@ -491,10 +672,8 @@ def import_supplier_monthly_data(records):
     conn = db(); c = conn.cursor()
     c.execute("CREATE TABLE IF NOT EXISTS supplier_carbon_data (id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_code VARCHAR(50), supplier_id INTEGER, report_month DATE, production_units INTEGER DEFAULT 0, electricity_kwh REAL DEFAULT 0, natural_gas_m3 REAL DEFAULT 0, steam_ton REAL DEFAULT 0, water_ton REAL DEFAULT 0, diesel_l REAL DEFAULT 0, gasoline_l REAL DEFAULT 0, coal_ton REAL DEFAULT 0, compressed_air_m3 REAL DEFAULT 0, calculated_co2_kg REAL DEFAULT 0, carbon_score REAL DEFAULT 0, carbon_level VARCHAR(10), notes TEXT, data_source VARCHAR(20) DEFAULT 'excel', submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(supplier_code, report_month))")
     count = 0
-    # 排放因子（系统统一配置）
-    factors = {"electricity_kwh": 0.5566, "natural_gas_m3": 2.16, "steam_ton": 276.0,
-               "diesel_l": 2.63, "gasoline_l": 2.30, "coal_ton": 2060.0, "compressed_air_m3": 0.0,
-               "water_ton": 0.0}
+    # 排放因子（系统统一配置，唯一出口 defaults.py；注意柴油/汽油此处为**按升**口径）
+    factors = SUPPLIER_FACTORS
     for r in records:
         # 计算碳排放（kg CO2）
         co2 = 0.0
@@ -527,44 +706,86 @@ def import_supplier_monthly_data(records):
 
 
 def import_org_structure(records):
+    """组织架构 — 按「组织名称」幂等 upsert（**不再 DELETE 全表**）。
+    两遍处理：第一遍保证所有节点存在（按名称去重，同名后者覆盖），第二遍统一解析父子关系。
+    这样父节点既可以是库里已有的，也可以是本批次里后出现的行，且不产生孤儿节点。"""
     conn = db(); c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS org_structure (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL,
+        parent_id INTEGER, level INTEGER DEFAULT 0)""")
+    conn.commit()
     count = 0
-    # 先清空再导入（结构简单）
-    c.execute("DELETE FROM org_structure")
-    parent_cache = {}
+    seen = set()
+    # 第一遍：确保节点存在
     for r in records:
-        parent_id = None
-        if r.get("parent_name"):
-            if r["parent_name"] in parent_cache:
-                parent_id = parent_cache[r["parent_name"]]
-        c.execute("INSERT INTO org_structure (name, parent_id, level) VALUES (?,?,?)",
-                  (r["name"], parent_id, r["level"]))
-        new_id = c.lastrowid
-        parent_cache[r["name"]] = new_id
+        name = (r.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        level = r.get("level")
+        if level is None:
+            level = 0
+        row = c.execute("SELECT id FROM org_structure WHERE name=?", (name,)).fetchone()
+        if row:
+            c.execute("UPDATE org_structure SET level=? WHERE id=?", (level, row["id"]))
+        else:
+            c.execute("INSERT INTO org_structure (name, level) VALUES (?,?)", (name, level))
         count += 1
+    conn.commit()
+    # 第二遍：解析父子关系
+    for r in records:
+        name = (r.get("name") or "").strip()
+        if not name:
+            continue
+        pn = (r.get("parent_name") or "").strip()
+        parent_id = None
+        if pn:
+            prow = c.execute("SELECT id FROM org_structure WHERE name=?", (pn,)).fetchone()
+            if prow:
+                parent_id = prow["id"]
+        c.execute("UPDATE org_structure SET parent_id=? WHERE name=?", (parent_id, name))
     conn.commit(); conn.close()
     return count
 
 
 def import_energy_flow_config(records):
-    """能流分析配置 — 存为JSON（替换硬编码流向比例）"""
-    path = os.path.join(IMPORT_DIR, "energy_flow_config.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(records, f, ensure_ascii=False, indent=2)
-    return len(records)
+    """能流分析配置 — 落库（此前只写 JSON 文件，导致导入页永远显示「需导入」，用户以为没成功）
+    按 (流入节点, 流出节点) 幂等写入。"""
+    conn = db(); c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS energy_flow_config (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        from_node VARCHAR(100) NOT NULL, to_node VARCHAR(100) NOT NULL,
+        ratio_pct REAL NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(from_node, to_node))""")
+    conn.commit()
+    count = 0
+    for r in records:
+        if not r.get("from_node") or not r.get("to_node"):
+            continue
+        c.execute("INSERT OR REPLACE INTO energy_flow_config (from_node, to_node, ratio_pct) VALUES (?,?,?)",
+                  (r["from_node"], r["to_node"], r.get("ratio_pct") or 0))
+        count += 1
+    conn.commit(); conn.close()
+    return count
 
 
 def import_data_sources(records):
-    """数据源配置 — 写入DB"""
+    """数据源配置 — 按 source_name 幂等写入（表可能不存在，先 ensure 建表）"""
     conn = db(); c = conn.cursor()
+    c.execute("CREATE TABLE IF NOT EXISTS data_sources (id INTEGER PRIMARY KEY AUTOINCREMENT, source_name VARCHAR(100) UNIQUE, source_type VARCHAR(50), config TEXT, status VARCHAR(20) DEFAULT 'active', last_data_at TIMESTAMP, remark TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+    conn.commit()
     count = 0
     for r in records:
+        if not r.get("source_name"):
+            continue
         config_json = r.get("config") or "{}"
         if isinstance(config_json, str):
             try: json.loads(config_json)
-            except: config_json = "{}"
-        c.execute("INSERT INTO data_sources (source_name, source_type, config, status) VALUES (?,?,?,?)",
-                  (r["source_name"], r["source_type"], config_json, r.get("status", "active")))
+            except Exception: config_json = "{}"
+        c.execute("DELETE FROM data_sources WHERE source_name=?", (r["source_name"],))
+        c.execute("INSERT INTO data_sources (source_name, source_type, config, status, remark) VALUES (?,?,?,?,?)",
+                  (r["source_name"], r.get("source_type", "excel"), config_json,
+                   r.get("status", "active"), r.get("remark", "")))
         count += 1
     conn.commit(); conn.close()
     return count
@@ -608,21 +829,8 @@ def list_import_logs(limit=20):
         return []
 
 
-def import_import_logs(records):
-    """导入记录 — 写入DB"""
-    ensure_import_logs_table()
-    conn = db(); c = conn.cursor()
-    count = 0
-    for r in records:
-        c.execute("INSERT INTO import_logs (table_name, file_name, records_imported, status, error_message, imported_by) VALUES (?,?,?,?,?,?)",
-                  (r["table_name"], r["file_name"], r["records_imported"],
-                   r["status"], r.get("error_message", ""), r.get("imported_by", "管理员")))
-        count += 1
-    conn.commit(); conn.close()
-    return count
-
-
 IMPORTERS = {
+    "devices": import_devices,
     "device_groups": import_device_groups,
     "production_data": import_production_data,
     "energy_records": import_energy_records,
@@ -638,7 +846,6 @@ IMPORTERS = {
     "org_structure": import_org_structure,
     "energy_flow_config": import_energy_flow_config,
     "data_sources": import_data_sources,
-    "import_logs": import_import_logs,
 }
 
 
@@ -647,7 +854,12 @@ REAL_TABLE_OF = {"supplier_monthly_data": "supplier_carbon_data"}
 
 
 def list_importable_tables():
-    """列出所有可导入的表，并带真实落库表的当前行数（供前端显示真实状态，替代硬编码判断）"""
+    """列出所有可导入的表，并带真实落库表的当前行数（供前端显示真实状态，替代硬编码判断）
+
+    注：曾尝试用 `MAX(rowid)` 近似行数（SQLite 对裸 MAX(rowid) 是 O(1)），
+    但本库历史上有大量「删除后重插」，rowid 与实际行数偏差 +600%~+1100%（实测 dna），
+    显示出来是错的，故保留精确 COUNT(*)。实测 16 张表合计 dna 395ms / demo 55ms，本就不是瓶颈。
+    """
     result = []
     conn = db(); c = conn.cursor()
     existing = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}

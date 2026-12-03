@@ -3,6 +3,7 @@ from fastapi import APIRouter, Query, Depends
 from db import get_db, ok, err
 from config import ROLE_PERMISSIONS
 from auth import require_perm_user, hash_password, write_op_log
+from timeutil import span_bounds
 from datetime import datetime, timedelta
 
 T = datetime.now(); D1 = (T - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -215,8 +216,8 @@ def peak_valley(date: str = Query(default=D1)):
     conn = get_db(); c = conn.cursor()
     rows = c.execute("""SELECT substr(timestamp,12,2) as h, AVG(total_active_power_kw) as avg,
         MAX(total_active_power_kw) as mx, MIN(total_active_power_kw) as mn
-        FROM energy_records WHERE timestamp>=? AND timestamp<=? GROUP BY h ORDER BY h""",
-                     (f"{date} 00:00:00", f"{date} 23:55:00")).fetchall()
+        FROM energy_records WHERE timestamp>=? AND timestamp<? GROUP BY h ORDER BY h""",
+                     span_bounds(date, date)).fetchall()
     conn.close()
     hrs = [{"hour": f"{r['h']}:00", "avg_kw": round(r['avg'], 2), "max_kw": round(r['mx'], 2), "min_kw": round(r['mn'], 2)} for r in rows]
     peak = max(hrs, key=lambda x: x['avg_kw']) if hrs else {}

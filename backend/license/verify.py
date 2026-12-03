@@ -26,18 +26,23 @@ DEFAULT_LICENSE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 def _candidate_dirs():
     """按优先级返回可能的 license 目录：
-    1) 环境变量 LICENSE_DIR 显式指定
-    2) 当前模块所在目录（backend/license/，部署实例常见位置）
-    3) 仓库根 license/（git 仓库里 license.key 放在根目录）
-    4) 典型部署路径兜底
+    1) 环境变量 LICENSE_DIR 显式指定（线上 systemd unit 已按实例配置，首选）
+    2) 当前模块所在目录（backend/license/，部署实例的规范位置）
+    3) 仓库根 license/（本地开发时 license.key 放在仓库根）
+
+    ⚠️ 2026-10-19 移除：此处原有第 4 项硬编码兜底
+       `dirs.append("/var/www/dna/ecms-backend/license")`
+       —— 会让任何缺少自有 license 的新实例**静默借用 DNA 的证书**并通过校验
+       （软模式下无任何报错，租户隔离形同虚设）。
+       现有 DEMO / DNA 的 license 均在各自 `backend/license/` 下，由第 2 项命中，
+       删除该兜底不影响它们；新实例缺证时按预期返回 LICENSE_NOT_FOUND。
     """
     dirs = []
     env = os.environ.get("LICENSE_DIR")
     if env:
         dirs.append(env)
     dirs.append(DEFAULT_LICENSE_DIR)
-    dirs.append(os.path.normpath(os.path.join(DEFAULT_LICENSE_DIR, "..", "license")))
-    dirs.append("/var/www/dna/ecms-backend/license")
+    dirs.append(os.path.normpath(os.path.join(DEFAULT_LICENSE_DIR, "..", "..", "license")))
     # 去重保序
     seen, out = set(), []
     for d in dirs:

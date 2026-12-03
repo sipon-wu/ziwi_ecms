@@ -1,5 +1,6 @@
 """知微能碳管理系统 — 配置管理"""
 import os
+from defaults import ELECTRICITY_FACTOR, COAL_TCE
 
 # 数据库
 DB_TYPE = os.getenv("DB_TYPE", "sqlite")  # sqlite / postgres
@@ -11,9 +12,9 @@ SECRET_KEY = os.getenv("JWT_SECRET", "ziwi-ecms-dev-secret-key-2026")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_HOURS = 24
 
-# 默认系数
-DEFAULT_CF = 0.5566  # kgCO2/kWh
-DEFAULT_COAL = 0.1229  # kgce/kWh
+# 默认系数（唯一出口见 defaults.py，此处仅保留历史别名，无引用方）
+DEFAULT_CF = ELECTRICITY_FACTOR  # kgCO2/kWh
+DEFAULT_COAL = COAL_TCE  # kgce/kWh
 
 # 默认管理员
 DEFAULT_ADMIN = {"username": "admin", "password": os.getenv("DEFAULT_ADMIN_PASS", "admin123")}

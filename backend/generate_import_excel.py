@@ -4,11 +4,16 @@
 import sys, os, random
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from data_import import generate_template_excel, import_excel, db
+from defaults import ELECTRICITY_FACTOR
 from datetime import datetime, timedelta
 
 random.seed(42)
 IMPORT_DIR = os.path.join(os.path.dirname(__file__), 'import_data')
 os.makedirs(IMPORT_DIR, exist_ok=True)
+
+# 月度碳预算(吨) —— 见 system_config 处注释。demo 口径默认 50（2026-10-22 全能源口径重定：
+# demo 月排放均值 46.15/峰值 48.87），可用 ECMS_CARBON_BUDGET 覆盖；dna 用 48。
+CARBON_BUDGET = os.environ.get('ECMS_CARBON_BUDGET', '50')
 
 WORK_CENTERS = [
     ('001-喷油螺杆大机组','production_unit',250,'1号厂房'),
@@ -57,17 +62,17 @@ clean()
 
 # ===== 1. 基础配置 =====
 print('\n📋 第1批：基础配置')
-do('device_groups', [[n, t, '', r, l, f'{n} - {t}'] for n,t,r,l in WORK_CENTERS])
+do('device_groups', [[n, t, r, l] for n,t,r,l in WORK_CENTERS])
 do('org_structure', [
     ['总装车间','',1],['一车间','总装车间',2],['二车间','总装车间',2],
     ['三车间','总装车间',2],['空压站','总装车间',2],['制造中心','',1],['质量部','',1]])
 do('emission_factors', [
-    ['电力排放因子',0.5566,'生态环境部2024','2026'],
-    ['天然气排放因子',2.16,'IPCC 2024','2026'],
-    ['蒸汽排放因子',276.0,'行业平均','2026'],
-    ['柴油排放因子',2.63,'IPCC 2024','2026'],
-    ['汽油排放因子',2.30,'IPCC 2024','2026'],
-    ['煤炭排放因子',2060.0,'IPCC 2024','2026']])
+    ['电力排放因子',ELECTRICITY_FACTOR,2026],
+    ['天然气排放因子',2.1622,2026],
+    ['蒸汽排放因子',276.0,2026],
+    ['柴油排放因子',3.0987,2026],
+    ['汽油排放因子',2.9277,2026],
+    ['煤炭排放因子',1900.3,2026]])
 do('alarm_rules', [
     ['001-喷油螺杆大机组','功率',240,'gt','warning','功率接近满载',1],
     ['002-无油螺杆组','功率',170,'gt','warning','功率接近满载',1],
@@ -76,8 +81,11 @@ do('alarm_rules', [
 print('\n📋 系统配置（直接插入）')
 sys_cfgs = [
     ('peak_start','08:00','峰时开始'),('peak_end','20:00','峰时结束'),
-    ('emission_factor','0.5566','电网排放因子(kgCO2/kWh)'),
-    ('carbon_budget_monthly','350','月度碳预算(吨)'),
+    ('emission_factor', str(ELECTRICITY_FACTOR), '电网排放因子(kgCO2/kWh)'),
+    # 月度碳预算(吨)：按本实例真实排放量级标定（电 ~30t/月 + 余量）。
+    # 旧值 350 是无依据的模板占位，会让使用率长期停在个位数、80% 警告线永不触发。
+    # 2026-10-22 用户拍板：demo=40、dna=30；其他实例可用环境变量覆盖。
+    ('carbon_budget_monthly', CARBON_BUDGET, '月度碳预算(吨)'),
     ('refresh_interval','10','实时刷新间隔(秒)'),
     ('page_size','20','默认分页大小'),
     ('alarm_retention_days','90','告警保留天数')]
@@ -89,14 +97,7 @@ for k,v,d in sys_cfgs:
 conn.commit(); conn.close()
 print(f'  ✅ system_config: {len(sys_cfgs)} 条')
 
-do('data_sources', [
-    ['peak_start','08:00','峰时开始','',''],
-    ['peak_end','20:00','峰时结束','',''],
-    ['emission_factor','0.5566','电网排放因子(kgCO2/kWh)','',''],
-    ['carbon_budget_monthly','350','月度碳预算(吨)','',''],
-    ['refresh_interval','10','实时刷新间隔(秒)','',''],
-    ['page_size','20','默认分页大小','',''],
-    ['alarm_retention_days','90','告警保留天数','','']])
+# 注：此前这里误把 system_config 的键值对当成数据源导入，已在 v3 移除
 do('data_sources', [
     ['本地Excel导入','excel','{}','active','手动上传Excel文件'],
     ['生产系统API','http','{}','active','自动从MES系统同步'],
@@ -108,7 +109,7 @@ pr_data = []
 for d in range(29,-1,-1):
     dt = (TN - timedelta(days=d)).strftime('%Y-%m-%d')
     u = random.randint(80,200)
-    pr_data.append([dt, u, round(u*0.35+random.random()*2,2), '正常生产'])
+    pr_data.append([dt, u, round(u*0.35+random.random()*2,2)])
 do('production_data', pr_data)
 
 # 能耗时序：近8天5分钟间隔（含今天）
@@ -128,7 +129,7 @@ for d in range(8,-1,-1):
             else: bp=1800+random.random()*300
             p = round(bp+(random.random()-0.5)*200,2)
             pf = round(0.90+random.random()*0.08,2)
-            er_data.append([ts, round(p*5/60,2), p, pf, round(49.8+random.random()*0.4,2)])
+            er_data.append([ts, round(p*5/60,2), p, pf])
 do('energy_records', er_data)
 
 # 设备能耗：近7天8-18点
@@ -148,7 +149,8 @@ for d in range(7,0,-1):
                                 round(375+random.random()*10,1), round(0.85+random.random()*0.12,2)])
 do('device_energy', de_data)
 
-do('carbon_quotas', [[oid, y, random.randint(5000,30000), round(random.randint(5000,30000)*random.random(),2)] for oid in range(1,5) for y in [2025,2026]])
+# 列序须与 data_import.TEMPLATES['carbon_quotas'] 一致：org_name, org_id, year, total_quota_ton, used_ton
+do('carbon_quotas', [['', oid, y, random.randint(5000,30000), round(random.randint(5000,30000)*random.random(),2)] for oid in range(1,5) for y in [2025,2026]])
 do('optimization_tasks', [
     ['空压机群控优化','001-喷油螺杆大机组',185000,'执行中'],
     ['无油螺杆效率提升','002-无油螺杆组',96000,'待执行'],
@@ -170,19 +172,19 @@ do('ccer_projects', [
     ['厂区绿化碳汇','碳汇','已核证',180,100],
     ['制氮机节能改造','节能增效','已备案',310,60]])
 do('energy_flow_config', [
-    ['购入电力','空压机组','28%'],['购入电力','机加工设备','55%'],
-    ['购入电力','测试台','8%'],['购入电力','辅助及照明','9%'],
-    ['空压机组','有效压缩空气','80%'],['空压机组','散热损失','20%'],
-    ['机加工设备','有效加工动能','70%'],['机加工设备','摩擦损失','30%']])
+    ['购入电力','空压机组',28],['购入电力','机加工设备',55],
+    ['购入电力','测试台',8],['购入电力','辅助及照明',9],
+    ['空压机组','有效压缩空气',80],['空压机组','散热损失',20],
+    ['机加工设备','有效加工动能',70],['机加工设备','摩擦损失',30]])
 
 # ===== 4. 供应商 =====
 print('\n📋 第4批：供应商')
 do('suppliers', [
-    ['上海XX钢材有限公司','SHTEEL001','张三','zhang@steel.com','华东'],
-    ['江苏YY精密铸造','JSCAST002','李四','li@cast.com','华东'],
-    ['浙江ZZ电机科技','ZJMOTOR003','王五','wang@motor.com','华东'],
-    ['安徽WW密封件','AHSEAL004','赵六','zhao@seal.com','华东'],
-    ['山东BB轴承','SDBEAR005','钱七','qian@bearing.com','华北']])
+    ['上海XX钢材有限公司','SHTEEL001','张三','zhang@steel.com'],
+    ['江苏YY精密铸造','JSCAST002','李四','li@cast.com'],
+    ['浙江ZZ电机科技','ZJMOTOR003','王五','wang@motor.com'],
+    ['安徽WW密封件','AHSEAL004','赵六','zhao@seal.com'],
+    ['山东BB轴承','SDBEAR005','钱七','qian@bearing.com']])
 sm_data = []
 for c in ['SHTEEL001','JSCAST002','ZJMOTOR003','AHSEAL004','SDBEAR005']:
     for m in range(1,6):

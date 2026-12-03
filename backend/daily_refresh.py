@@ -1,36 +1,59 @@
-"""
-知微能碳 — 每日轻量级数据刷新
+# -*- coding: utf-8 -*-
+"""知微能碳 — 每日轻量级数据刷新
+
 每天 0:00 cron 执行：
 1. 补充今日能耗时序数据（energy_records）
 2. 补充今日设备能耗数据（device_energy）
 3. 不触碰配置表和历史数据
 （注意：guest 操作记录由每月1日的 monthly_guest_cleanup.py 统一清除）
 
-能源模型（与 backfill_seasonal.py 一致）：
-  当日目标能耗 = 月产量 × 基准单耗(BASE_PER_UNIT) × 季节系数(SEASONAL_FACTOR) × 当日权重
-  无产量月份 → 日均基准(DAY_BASE) × 季节系数
+能耗口径（2026-10-21 重构，详见 factory_calendar.py）：
+    生产日 = (基础负荷 1200 + 生产负荷 1200) × 季节系数
+    放假日 =  基础负荷 1200 × 季节系数
+    「哪天生产」由工厂日历决定（支持双休 / 大小周 / 法定假期）
+
+重构原因（旧版三处硬伤）：
+  1. 只扣周日，法定假期当满负荷 → 分母虚大 28.7%
+  2. 用「本月累计产量 ÷ 整月权重」当分母 → 日能耗随月内天数单调爬升
+     （dna 实测 10-16 起 420→466→505→584，月底会爬到约 1183 的假象）
+  3. 与产量侧口径不一致：产量按周末全停，能耗却按周六满负荷摊
+新口径下日能耗只随「生产日/放假日」与季节小幅变化，不再与月内进度挂钩。
 """
 import sqlite3, random, os
-from datetime import datetime, timedelta
+from datetime import datetime
+
+from factory_calendar import daily_kwh, day_kind, describe
 
 DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "energy_data.db")
 
-random.seed(int(datetime.now().strftime("%Y%m%d")))
-today = datetime.now().strftime("%Y-%m-%d")
-now = datetime.now().strftime("%Y-%m-%d %H:%M")
+now_dt = datetime.now()
+today = now_dt.strftime("%Y-%m-%d")
+today_date = now_dt.date()
+now = now_dt.strftime("%Y-%m-%d %H:%M")
 
-# ====== 季节变量规则：冬季无空调→系数<1；夏季空调→系数>1 ======
-SEASONAL_FACTOR = {
-    1: 0.93, 2: 0.90, 3: 0.96, 4: 1.00, 5: 1.00, 6: 1.05,
-    7: 1.10, 8: 1.08, 9: 1.00, 10: 0.97, 11: 0.94, 12: 0.92,
-}
-BASE_PER_UNIT = 6800   # 基准单耗 kWh/台（再乘季节系数）
-DAY_BASE = 64000       # 无产量月份的日均基准 kWh
+random.seed(int(now_dt.strftime("%Y%m%d")))
 
 SLOTS = [(h, m) for h in range(24) for m in range(0, 60, 5)]
 
 
+def target_from_daily_energy(cursor, date_str):
+    """优先以 `daily_energy` 当日电力值作为当日目标，取不到再回落工厂日历。
+
+    为什么需要这层（2026-10-22）：
+      `daily_energy` 是「用能概况年度柱图 / 碳管理核算」的唯一口径，`energy_records`
+      是「用能概况 total_kwh / 驾驶舱」的口径。两者必须相等，否则同一个页面上下打架。
+      dna 的 `daily_energy` 本就由 factory_calendar 生成（值完全相等，此层对 dna 无影响）；
+      而 demo 的 `daily_energy` 沿用历史口径（休息日按 50%），若直接用 factory_calendar
+      的 5%，周末会被写成 116 kWh 而非 1,238 kWh，差 10 倍 —— 本层用于消除该断层。
+    """
+    row = cursor.execute(
+        "SELECT value FROM daily_energy WHERE date=? AND energy_type='electricity'",
+        (date_str,)).fetchone()
+    return float(row[0]) if row and row[0] else None
+
+
 def load_shape():
+    """日内 5 分钟负荷形状：早峰 / 午休 / 下午 / 晚班 / 夜间基础负荷。"""
     raw = []
     for h, m in SLOTS:
         if 8 <= h < 12:
@@ -50,14 +73,11 @@ def load_shape():
 
 SHAPE = load_shape()
 
-_today_month = int(datetime.now().strftime("%m"))
-SEASONAL = SEASONAL_FACTOR[_today_month]
-
-# 作息制度：每日 8:00-17:00 生产，午休 12:00-13:00 低载，每周6天(周一~周六)，周日仅基础负荷
+# 作息：每日 8:00-17:00 生产，午休 12:00-13:00 低载
 WORK_SLOTS = [(h, m) for h in range(8, 18) for m in range(0, 60, 5)]
 LUNCH = {(12, m) for m in range(0, 60, 5)}
 
-print(f"[{now}] 每日数据刷新开始... date={today} 季节系数={SEASONAL}")
+print(f"[{now}] 每日数据刷新开始... date={today} 口径={describe()}")
 
 conn = sqlite3.connect(DB)
 conn.row_factory = sqlite3.Row
@@ -80,29 +100,16 @@ if cnt == 0:
     )
     print(f"  [0] 初始化 optimization_tasks: {len(tasks)} 条")
 
-# 计算今日目标能耗
-units_this_month = c.execute(
-    "SELECT SUM(units_produced) FROM production_data WHERE strftime('%Y-%m', date)=?",
-    (datetime.now().strftime("%Y-%m"),)
-).fetchone()[0] or 0
-
-if units_this_month:
-    y, mo = datetime.now().year, _today_month
-    if mo == 12:
-        dim = 31
-    else:
-        dim = (datetime(y, mo + 1, 1) - datetime(y, mo, 1)).days
-    total_w = 0.0
-    for d in range(1, dim + 1):
-        total_w += 1.0 if datetime(y, mo, d).weekday() != 6 else 0.12
-    dw = 1.0 if datetime.now().weekday() != 6 else 0.12
-    month_target = units_this_month * BASE_PER_UNIT * SEASONAL
-    day_total = month_target * dw / total_w
-    print(f"  [*] 产量联动: 本月产量{units_this_month} → 今日目标 {day_total:,.0f} kWh")
+# 计算今日目标能耗 —— 优先跟随 daily_energy（与碳管理同源），回落工厂日历
+kind = day_kind(today_date)
+day_total = target_from_daily_energy(c, today)
+if day_total is None:
+    day_total = daily_kwh(today_date)
+    src = "工厂日历"
 else:
-    dw = 1.0 if datetime.now().weekday() != 6 else 0.12
-    day_total = DAY_BASE * SEASONAL * dw
-    print(f"  [*] 无产量月份: 今日目标 {day_total:,.0f} kWh (日均×季节×作息)")
+    src = "daily_energy"
+kind_cn = {'work': '生产日', 'rest': '休息日', 'holiday': '法定假日'}[kind]
+print(f"  [*] {kind_cn}: 今日目标 {day_total:,.0f} kWh（来源 {src}）")
 
 # 1. 补充今日能耗时序（288个5分钟点）
 existing = c.execute("SELECT COUNT(*) FROM energy_records WHERE timestamp LIKE ?", (f"{today}%",)).fetchone()[0]
@@ -135,13 +142,18 @@ else:
     weights = [d["rated_power"] * d["utilization"] for d in devices]
     total_w = sum(weights) or 1
     n_slot = len(WORK_SLOTS)
+    # 归一化（2026-10-21）：午休时段 factor=0.12 会让「分摊总量」比当天总电量少约 8.8%，
+    # 导致月度柱图(device_energy) 与 KPI(energy_records) 对不上。此处把权重补回来，
+    # 保证各设备各时段电量之和 == 当天总电量。
+    factor_sum = sum(0.12 if (h, m) in LUNCH else 1.0 for (h, m) in WORK_SLOTS)
+    norm = (n_slot / factor_sum) if factor_sum else 1.0
     rows = []
     for d, w in zip(devices, weights):
         d_daily = day_total * (w / total_w)
         per_slot = d_daily / n_slot
         for (h, m) in WORK_SLOTS:
             factor = 0.12 if (h, m) in LUNCH else 1.0
-            pw = per_slot * 12 * factor * (1 + (random.random() - 0.5) * 0.05)
+            pw = per_slot * 12 * factor * norm * (1 + (random.random() - 0.5) * 0.05)
             rows.append((
                 f"{today} {h:02d}:{m:02d}",
                 d["device_name"], round(pw, 2), round(pw * 5 / 60, 2),

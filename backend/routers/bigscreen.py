@@ -1,6 +1,7 @@
 """知微能碳 — 大屏看板 API（供独立看板服务器调用）"""
 from fastapi import APIRouter, Query
 from db import get_db, ok, CF
+from timeutil import span_bounds, day_lo
 from datetime import datetime
 
 router = APIRouter(prefix="/api/bigscreen", tags=["大屏看板"])
@@ -10,14 +11,14 @@ router = APIRouter(prefix="/api/bigscreen", tags=["大屏看板"])
 def bigscreen_summary(date: str = Query(default=None)):
     if not date: date = datetime.now().strftime('%Y-%m-%d')
     conn = get_db(); c = conn.cursor()
-    t_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                      (f"{date} 00:00:00", f"{date} 23:55:00")).fetchone()[0] or 0
+    t_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<?",
+                      span_bounds(date, date)).fetchone()[0] or 0
     y = (datetime.strptime(date, '%Y-%m-%d') - __import__('datetime').timedelta(days=1)).strftime('%Y-%m-%d')
-    y_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                      (f"{y} 00:00:00", f"{y} 23:55:00")).fetchone()[0] or 0
+    y_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<?",
+                      span_bounds(y, y)).fetchone()[0] or 0
     m_start = date[:7] + '-01'
-    m_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                      (f"{m_start} 00:00:00", f"{date} 23:55:00")).fetchone()[0] or 0
+    m_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<?",
+                      span_bounds(m_start, date)).fetchone()[0] or 0
     devices = c.execute("SELECT COUNT(DISTINCT device_name) as cnt FROM device_energy").fetchone()[0] or 0
     alarms = c.execute("SELECT COUNT(*) FROM alarms WHERE status='active'").fetchone()[0] or 0
     conn.close()
@@ -31,8 +32,8 @@ def bigscreen_trend(date: str = Query(default=None)):
     if not date: date = datetime.now().strftime('%Y-%m-%d')
     conn = get_db(); c = conn.cursor()
     rows = c.execute("""SELECT substr(timestamp,12,2) as h, AVG(total_active_power_kw) as avg
-        FROM energy_records WHERE timestamp>=? AND timestamp<=? GROUP BY h ORDER BY h""",
-                     (f"{date} 00:00:00", f"{date} 23:55:00")).fetchall()
+        FROM energy_records WHERE timestamp>=? AND timestamp<? GROUP BY h ORDER BY h""",
+                     span_bounds(date, date)).fetchall()
     conn.close()
     hours = [{"hour": f"{r['h']}:00", "kw": round(r['avg'], 2)} for r in rows]
     peak = max(hours, key=lambda x: x['kw']) if hours else {}
@@ -46,8 +47,8 @@ def bigscreen_structure(date: str = Query(default=None)):
     if not date: date = datetime.now().strftime('%Y-%m-%d')
     conn = get_db(); c = conn.cursor()
     rows = c.execute("""SELECT device_name, SUM(energy_kwh) as t FROM device_energy
-        WHERE timestamp>=? AND timestamp<=? GROUP BY device_name ORDER BY t DESC""",
-                     (f"{date} 00:00:00", f"{date} 23:55:00")).fetchall()
+        WHERE timestamp>=? AND timestamp<? GROUP BY device_name ORDER BY t DESC""",
+                     span_bounds(date, date)).fetchall()
     conn.close()
     total = sum(r['t'] for r in rows) or 1
     colors = ["#5470c6","#91cc75","#fac858","#ee6666","#73c0de","#3ba272","#fc8452","#9a60b4"]
@@ -61,11 +62,11 @@ def bigscreen_structure(date: str = Query(default=None)):
 def bigscreen_carbon(date: str = Query(default=None)):
     if not date: date = datetime.now().strftime('%Y-%m-%d')
     conn = get_db(); c = conn.cursor()
-    t_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                      (f"{date} 00:00:00", f"{date} 23:55:00")).fetchone()[0] or 0
+    t_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<?",
+                      span_bounds(date, date)).fetchone()[0] or 0
     m_start = date[:7] + '-01'
-    m_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                      (f"{m_start} 00:00:00", f"{date} 23:55:00")).fetchone()[0] or 0
+    m_kwh = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<?",
+                      span_bounds(m_start, date)).fetchone()[0] or 0
     conn.close()
     t_co2 = round(t_kwh * CF / 1000, 2)
     m_co2 = round(m_kwh * CF / 1000, 2)
@@ -95,7 +96,7 @@ def bigscreen_alarm(date: str = Query(default=None)):
     if not date: date = datetime.now().strftime('%Y-%m-%d')
     conn = get_db(); c = conn.cursor()
     active = c.execute("SELECT COUNT(*) FROM alarms WHERE status='active'").fetchone()[0] or 0
-    today_new = c.execute("SELECT COUNT(*) FROM alarms WHERE created_at>=?", (f"{date} 00:00:00",)).fetchone()[0] or 0
+    today_new = c.execute("SELECT COUNT(*) FROM alarms WHERE created_at>=?", (day_lo(date),)).fetchone()[0] or 0
     recent = c.execute("SELECT * FROM alarms WHERE status='active' ORDER BY created_at DESC LIMIT 5").fetchall()
     conn.close()
     return ok({"date": date, "total_active": active, "today_new": today_new,
@@ -108,8 +109,8 @@ def bigscreen_ranking(date: str = Query(default=None), limit: int = 5):
     if not date: date = datetime.now().strftime('%Y-%m-%d')
     conn = get_db(); c = conn.cursor()
     rows = c.execute("""SELECT device_name, SUM(energy_kwh) as t FROM device_energy
-        WHERE timestamp>=? AND timestamp<=? GROUP BY device_name ORDER BY t DESC LIMIT ?""",
-                     (f"{date} 00:00:00", f"{date} 23:55:00", limit)).fetchall()
+        WHERE timestamp>=? AND timestamp<? GROUP BY device_name ORDER BY t DESC LIMIT ?""",
+                     (*span_bounds(date, date), limit)).fetchall()
     total = sum(r['t'] for r in rows) or 1
     conn.close()
     return ok({"date": date, "ranking": [{"rank": i+1, "name": r['device_name'],

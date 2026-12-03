@@ -4,9 +4,22 @@ from db import get_db, ok
 
 router = APIRouter(prefix="/api/device", tags=["设备能耗校对"])
 
+# ── 结果缓存 ────────────────────────────────────────────────────────────────
+# 本接口要对 device_energy 全历史（数百万行）做逐设备聚合，即使有覆盖索引也要约 1 秒。
+# 校验结果是纯函数，只依赖表内容。device_energy 只追加不修改，
+# 故用 `MAX(rowid)` 作为内容指纹：指纹不变 ⇒ 结果可直接复用。
+_CACHE = {"fp": None, "payload": None}
+
+
+def _fingerprint(c):
+    try:
+        return c.execute("SELECT MAX(rowid) FROM device_energy").fetchone()[0] or 0
+    except Exception:
+        return -1
+
 
 @router.get("/energy_check")
-def energy_check():
+def energy_check(refresh: bool = Query(False, description="忽略缓存重新计算")):
     """设备能耗数据质量校验（对齐 ISO 50001 条款 9.1 监视测量）：
        A. 单点功率超过额定功率
           - 越限读数占比 >= 2%  → 判定“持续过载”（真实超铭牌运行）
@@ -22,6 +35,11 @@ def energy_check():
         conn.close()
         return ok({"summary": {"note": "devices 表不存在"}, "items": []})
 
+    fp = _fingerprint(c)
+    if not refresh and fp == _CACHE["fp"] and _CACHE["payload"] is not None:
+        conn.close()
+        return ok(_CACHE["payload"])
+
     dev_rows = c.execute(
         "SELECT id, device_name, rated_power, work_center_id, system_id, device_type, impact_level "
         "FROM devices"
@@ -32,11 +50,13 @@ def energy_check():
     wc_name = {r['id']: r['name'] for r in wc_rows}
 
     # 逐台能耗聚合（一次扫描大表）
+    # 依赖覆盖索引 idx_de_dev_pw_kwh(device_id, power_kw, energy_kwh)：纯索引扫描免回表。
     c.execute(
         "SELECT device_id, MAX(power_kw) AS mx, AVG(power_kw) AS av, "
         "COUNT(*) AS n, SUM(energy_kwh) AS tot FROM device_energy GROUP BY device_id"
     )
     agg = c.fetchall()
+
 
     sys_tot = {}
     for r in agg:
@@ -120,4 +140,7 @@ def energy_check():
         "flag_c": sum(1 for it in items if 'C' in it['flags']),
         "flagged_devices": sum(1 for it in items if it['flags']),
     }
-    return ok({"summary": summary, "items": items})
+    payload = {"summary": summary, "items": items}
+    _CACHE["fp"] = fp
+    _CACHE["payload"] = payload
+    return ok(payload)

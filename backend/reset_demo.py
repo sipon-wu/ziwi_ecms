@@ -8,6 +8,8 @@
     optimization_tasks, supplier_carbon_data, operation_logs
 """
 import sys, os, sqlite3, subprocess
+from defaults import CF as _CF
+from timeutil import month_bounds
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(BASE, "energy_data.db")
@@ -139,10 +141,12 @@ for dg, met, lvl, msg, cv, th, st in demo_alarms:
 
 # 5d. 碳预算超限报警（关联碳预算警告）
 budget_row = c.execute("SELECT config_value FROM system_config WHERE config_key='carbon_budget_monthly'").fetchone()
-budget = float(budget_row[0]) if budget_row else 350
-month_co2 = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<=?",
-                      (f"{today[:7]}-01 00:00:00", f"{today[:7]}-28 23:55:00")).fetchone()[0] or 0
-month_co2_ton = round(month_co2 * 0.5566 / 1000, 2)
+budget = float(budget_row[0]) if budget_row else 50
+# 与 routers/carbon.py:carbon_budget 保持同一口径：整月（左闭右开），别用 -28
+_mlo, _mhi = month_bounds(today[:7])
+month_co2 = c.execute("SELECT SUM(total_energy_kwh) FROM energy_records WHERE timestamp>=? AND timestamp<?",
+                      (_mlo, _mhi)).fetchone()[0] or 0
+month_co2_ton = round(month_co2 * _CF / 1000, 2)
 budget_pct = round(month_co2_ton / budget * 100, 1)
 if budget_pct > 80:
     ts = f"{today} 08:00:00"
