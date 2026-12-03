@@ -113,11 +113,15 @@ def dashboard_trend(date: str = Query(default=None)):
     c = conn.cursor()
     t = datetime.strptime(date, '%Y-%m-%d')
     y = (t - timedelta(days=1)).strftime('%Y-%m-%d')
+    # GROUP BY timestamp：防御同时刻重复行（2026-12-04 前的零值行曾使曲线出现锯齿双点）。
+    # 取 MAX 而非 AVG：同刻一真一零时保留真值，不被零值拉低。
     cur = c.execute(
-        "SELECT timestamp,total_active_power_kw FROM energy_records WHERE timestamp>=? AND timestamp<? ORDER BY timestamp",
+        "SELECT timestamp, MAX(total_active_power_kw) AS total_active_power_kw FROM energy_records "
+        "WHERE timestamp>=? AND timestamp<? GROUP BY timestamp ORDER BY timestamp",
         span_bounds(date, date)).fetchall()
     yst = c.execute(
-        "SELECT timestamp,total_active_power_kw FROM energy_records WHERE timestamp>=? AND timestamp<? ORDER BY timestamp",
+        "SELECT timestamp, MAX(total_active_power_kw) AS total_active_power_kw FROM energy_records "
+        "WHERE timestamp>=? AND timestamp<? GROUP BY timestamp ORDER BY timestamp",
         span_bounds(y, y)).fetchall()
     conn.close()
     ct, cp = [r['timestamp'].split(' ')[1][:5]
