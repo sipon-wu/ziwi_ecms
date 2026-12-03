@@ -1,0 +1,35 @@
+# ===== 行尾统一 =====
+# 2026-12-03：Windows 侧 core.autocrlf=true 会把检出转成 CRLF，而 CVM 线上是 LF，
+# 导致本地与线上逐文件 sha256 对账出现纯行尾的假差异。此处显式固定。
+*.py   text eol=lf
+*.sql  text eol=lf
+*.sh   text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+*.txt  text eol=lf
+*.vue  text eol=lf
+*.js   text eol=lf
+*.ts   text eol=lf
+*.css  text eol=lf
+*.html text eol=lf
+*.pem  text eol=lf
+
+# Windows 批处理必须 CRLF，否则 cmd 解析异常
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# ===== 二进制（禁止任何行尾转换）=====
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.xlsx binary
+*.xls  binary
+*.docx binary
+*.doc  binary
+*.vsdx binary
+*.xmind binary
+*.db   binary
+*.tar  binary
+*.gz   binary
