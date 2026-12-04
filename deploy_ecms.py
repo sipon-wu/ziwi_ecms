@@ -13,7 +13,10 @@ CVM 运行时事实（2026-12-03 实测 systemctl cat）：
   1. 默认 dry-run，只比对 sha256，不写任何东西；--apply 才上传 + 重启服务。
   2. 只走 systemctl restart <unit>，绝不 pkill/fuser，避免误杀其他租户实例。
   3. 逐文件 sha256：上传前比对、上传后复验，任一不一致立即中止且不重启。
-  4. 覆盖前把远端旧文件备份到 <远端目录>/.deploy_bak.<时间戳>/（保留相对路径）。
+  4. 覆盖前把远端旧文件备份到 /root/ecms_backup/deploy/<tenant>_<时间戳>/（保留相对路径）。
+     ⚠️ 备份目录刻意放在后端目录**之外**：ecms_sync_check.sh 会 os.walk 整个后端目录做同源比对，
+        备份放在树内（旧做法 <后端目录>/.deploy_bak.<ts>/）会被当成"某环境独有文件"而每早误报
+        （2026-12-04 踩过，目录名是 _bak 不含 ".bak"，哨兵旧规则拦不住）。
   5. 永不触碰：energy_data.db*、license/license.key、*.log、__pycache__、*.bak.*
   6. 二进制原样传输，不做行尾转换；仅行尾不同（CRLF/LF）的文件标记 [EOL] 并跳过。
 
@@ -54,7 +57,8 @@ EXCLUDE_NAME_KEY = ("license.key", ".env")
 EXCLUDE_MARK = (".bak.",)
 INCLUDE_SUFFIX = (".py", ".sql", ".json", ".pem", ".md", ".txt", ".sh")
 
-BAK_PREFIX = ".deploy_bak."
+# 备份根目录：必须在后端目录之外，否则会污染同源哨兵的 os.walk 比对（见文件头第 4 条）
+BAK_ROOT = os.environ.get("ECMS_BAK_ROOT", "/root/ecms_backup/deploy")
 
 
 def sha256_file(path):
@@ -228,7 +232,7 @@ def main():
         return 0
 
     ts = time.strftime("%Y%m%d_%H%M%S")
-    bak = "%s/%s%s" % (rdir, BAK_PREFIX, ts)
+    bak = "%s/%s_%s" % (BAK_ROOT, args.tenant, ts)
     sftp = ssh.open_sftp()
 
     # 1) 备份将被覆盖的远端文件
@@ -296,6 +300,8 @@ def main():
 
     print("\n部署完成：%s" % t["domain"])
     print("远端备份：%s" % bak)
+    print("回滚全部：cd %s && cp -a %s/. . && systemctl restart %s" % (rdir, bak, svc))
+    print("回滚单件：cp -a %s/<相对路径> %s/<相对路径>" % (bak, rdir))
     ssh.close()
     return 0
 
